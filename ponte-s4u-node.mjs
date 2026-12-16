@@ -234,7 +234,9 @@ const server = http.createServer(async (req, res) => {
       }));
       res.end(out);
     } catch (e) {
-      sendText(res, 502, 'ponte s4u: ' + (e && e.message ? e.message : String(e)));
+      // 200 + testo: alcuni host (Hostless) sostituiscono i 502 con una pagina
+      // generica, cosi' il messaggio d'errore vero arriva comunque al worker.
+      sendText(res, 200, 'ponte s4u ERRORE: ' + (e && e.message ? e.message : String(e)));
     }
     return;
   }
@@ -264,7 +266,7 @@ const server = http.createServer(async (req, res) => {
       const buf = Buffer.from(await up.arrayBuffer());
       res.end(buf);
     } catch (e) {
-      sendText(res, 502, 'ponte s4u seg: ' + (e && e.message ? e.message : String(e)));
+      sendText(res, 500, 'ponte s4u seg: ' + (e && e.message ? e.message : String(e)));
     }
     return;
   }
