@@ -11,6 +11,10 @@
 // Non servono dipendenze: solo Node 18 o piu' recente.
 
 import http from 'node:http';
+import { webcrypto } from 'node:crypto';
+
+// Su Node 18 crypto non e' globale: usa quello di node:crypto.
+const crypto = globalThis.crypto || webcrypto;
 
 const BASE = 'https://sports4u.st';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
@@ -32,16 +36,9 @@ const TICKET_TTL = 100 * 1000;
 const b64uToBytes = (s) => {
   s = String(s || '').replace(/-/g, '+').replace(/_/g, '/');
   while (s.length % 4) s += '=';
-  const bin = atob(s);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
+  return new Uint8Array(Buffer.from(s, 'base64'));
 };
-const bytesToB64u = (b) => {
-  let bin = '';
-  for (const x of b) bin += String.fromCharCode(x);
-  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-};
+const bytesToB64u = (b) => Buffer.from(b).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const bytesToHex = (b) => { let s = ''; for (const x of b) s += x.toString(16).padStart(2, '0'); return s; };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
