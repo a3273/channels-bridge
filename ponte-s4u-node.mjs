@@ -92,18 +92,19 @@ function calc(seed, ops) {
 async function earnGate(playRef) {
   const now = Date.now();
   if (gateCache.clearance && gateCache.until > now + 60 * 1000) return gateCache.clearance;
+  let dbg = '';
   for (let t = 0; t < 3; t++) {
     if (t) await sleep(2500);
     try {
       const rc = await fetch(BASE + '/api/gate/challenge', {
         method: 'POST', headers: apiHeaders(playRef, { 'Content-Type': 'application/json' }), body: '{}',
       });
-      if (!rc.ok) continue;
+      if (!rc.ok) { dbg += '|challenge HTTP ' + rc.status + ' ' + (await rc.text()).slice(0, 80); continue; }
       const d = (await rc.json()).data;
-      if (!d || !d.salt || !d.prefix || !d.token) continue;
+      if (!d || !d.salt || !d.prefix || !d.token) { dbg += '|challenge dati mancanti'; continue; }
       const t0 = Date.now();
       const sol = await solvePow(d.salt, d.cost || 1000, d.max || 400, d.prefix);
-      if (!sol) continue;
+      if (!sol) { dbg += '|pow non risolto cost=' + d.cost + ' max=' + d.max; continue; }
       const lay = d.probe && d.probe.lay
         ? (d.probe.lay.w || 0) + 2 * (d.probe.lay.p || 0) + 2 * (d.probe.lay.b || 0) : 0;
       const sty = (d.probe && Array.isArray(d.probe.sty)) ? d.probe.sty.slice(0, 3) : [0, 0, 0];
@@ -119,17 +120,18 @@ async function earnGate(playRef) {
       const rv = await fetch(BASE + '/api/gate/verify', {
         method: 'POST', headers: apiHeaders(playRef, { 'Content-Type': 'application/json' }), body,
       });
-      if (!rv.ok) continue;
-      const vj = await rv.json();
+      const vtxt = await rv.text();
+      if (!rv.ok) { dbg += '|verify HTTP ' + rv.status + ' ' + vtxt.slice(0, 100); continue; }
+      let vj = null; try { vj = JSON.parse(vtxt); } catch (e) { }
       const clearance = vj && vj.data && vj.data.clearance;
-      if (!clearance) continue;
+      if (!clearance) { dbg += '|verify senza clearance ' + vtxt.slice(0, 100); continue; }
       const ttl = (vj.data.ttl && vj.data.ttl > 60) ? vj.data.ttl : 1800;
       gateCache.clearance = clearance;
       gateCache.until = Date.now() + ttl * 1000;
       return clearance;
-    } catch (e) { /* riprova */ }
+    } catch (e) { dbg += '|eccezione ' + (e && e.message ? e.message : String(e)); }
   }
-  throw new Error('gate Sports4U non superato');
+  throw new Error('gate Sports4U non superato' + dbg);
 }
 
 // --- feed, watch, playlist --------------------------------------------------
