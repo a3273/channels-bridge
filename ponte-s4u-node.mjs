@@ -181,17 +181,29 @@ async function getPlaylist(channelId) {
   const feed = feeds[0];
   const playRef = BASE + '/play/channel/' + encodeURIComponent(channelId) + '?copy=' + encodeURIComponent(feed.streamId);
   let lastErr = '';
-  // Fino a 3 tentativi: sul 410 'provider ended' si prende un biglietto nuovo
-  // (altro edge) e si riprova, come fa il worker.
-  for (let t = 0; t < 3; t++) {
-    const tk = await getTicket(feed, playRef, t > 0);
+  // Il biglietto vale sull'edge indicato dall'URL restituito da watch: si prova
+  // PRIMA quello, poi (se serve) gli altri edge. Sul 410 'provider ended' del
+  // proprio edge si aspetta un attimo e si prende un biglietto nuovo: a volte
+  // il provider riparte dopo pochi secondi (visto su Tennis e Max).
+  for (let t = 0; t < 4; t++) {
+    if (t) await sleep(1000 * t);
+    let tk;
+    try { tk = await getTicket(feed, playRef, t > 0); }
+    catch (e) { lastErr = e && e.message ? e.message : String(e); continue; }
+    const cand = [tk].concat(absEdge(tk).filter((x) => x !== tk));
     let retry = false;
-    for (const u of absEdge(tk)) {
-      const r = await fetch(u, { headers: edgeHeaders(playRef) });
-      const txt = await r.text();
-      if (r.ok && txt.includes('#EXTM3U')) return { txt, base: u, playRef };
-      lastErr = 'HTTP ' + r.status + ' ' + txt.slice(0, 60).replace(/\s+/g, ' ');
-      if (r.status === 410) { retry = true; break; } // provider ended: nuovo biglietto
+    for (const u of cand) {
+      try {
+        const r = await fetch(u, { headers: edgeHeaders(playRef) });
+        const txt = await r.text();
+        if (r.ok && txt.includes('#EXTM3U')) return { txt, base: u, playRef };
+        lastErr = 'HTTP ' + r.status + ' ' + txt.slice(0, 60).replace(/\s+/g, ' ');
+        if (r.status === 410) {
+          retry = true;
+          if (u === tk) break; // l'edge del biglietto dice 'provider ended'
+          continue;
+        }
+      } catch (e) { lastErr = e && e.message ? e.message : String(e); }
     }
     if (!retry) break;
   }
