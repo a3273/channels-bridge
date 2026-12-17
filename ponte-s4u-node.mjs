@@ -3,11 +3,18 @@
 // Per host che eseguono un processo Node (Hostless, Railway, Botkeep, Waifly, VPS).
 // Fa gate + watch + playlist + segmenti Sports4U sempre dallo stesso IP.
 //
-// Uso:
-//   http://<host>/?ch=SkySportBasket.it    -> playlist HLS
-//   http://<host>/?seg=<url-segmento>      -> segmento video
+// File unico per due provider (repo sports4u e repo daddy): il parametro p=
+// sceglie il provider, come nelle URL dei repo (/live?ch=...&p=...).
+// Uso Sports4U (p=s4u; se p manca vale s4u, per compatibilita'):
+//   http://<host>/?p=s4u&ch=SkySportBasket.it            -> playlist HLS
+//   http://<host>/?p=s4u&seg=<url-segmento>              -> segmento video
+// Uso Daddy:
+//   http://<host>/?p=daddy&ch=869                        -> playlist HLS
+//   http://<host>/?p=daddy&seg=<url-segmento>&r=<referer> -> segmento video
+// Con BRIDGE_TOKEN impostata (env), aggiungere &k=<token> a ogni richiesta.
 //
 // Avvio: node ponte-s4u-node.mjs   (porta: env PORT, default 3000)
+// Variabili: PORT, PUBLIC_URL, BRIDGE_TOKEN (opzionale: protegge il ponte).
 // Non servono dipendenze: solo Node 18 o piu' recente.
 
 import http from 'node:http';
@@ -19,6 +26,7 @@ const crypto = globalThis.crypto || webcrypto;
 const BASE = 'https://sports4u.st';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 const PORT = parseInt(process.env.PORT || '3000', 10);
+const BRIDGE_TOKEN = String(process.env.BRIDGE_TOKEN || '').trim();
 const CORS = {
   'access-control-allow-origin': '*',
   'access-control-allow-headers': 'Range, User-Agent, Referer, Origin, Accept',
@@ -210,6 +218,143 @@ async function getPlaylist(channelId) {
   throw new Error('playlist Sports4U KO: ' + lastErr);
 }
 
+// --- DADDY (stesso IP per resolve, playlist e segmenti) ---------------------
+const DADDY_WATCH_BASES = ['https://thedaddy.pk', 'https://thedaddy.li'];
+const DADDY_HOSTS = [
+  'hdm1.net','wideiptv.top','dembed.st','thedaddy.li','thedaddy.pk','wedd48c.top',
+  'dlstreams.pk','dlstreams.top',
+  'newkso.ru','enviromentalanimal.horse','soyspace.cyou','dlstreams.top','ksohls.ru',
+  'daddylive.app','dlive.sx','iosplayer.ru','ilovetoplay.xyz','waterera.net',
+  'livelive24.com','romponalis.st','hitsplay.fun','dvalna.ru','codepcplay.fun',
+  'assetrage.net','tiestep.top','icelanders.st','epiembeds.online'
+];
+const daddyCache = new Map();   // id -> { url, ref, exp }
+const daddyFail = new Map();   // id -> timestamp ultimo errore
+const daddyFailTTL = 10 * 1000;
+
+function daddyHostOk(host) {
+  const h = String(host || '').toLowerCase();
+  return DADDY_HOSTS.some((d) => h === d || h.endsWith('.' + d));
+}
+function daddyNavHeaders(ref) {
+  return {
+    'User-Agent': UA,
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+    'Accept-Language': 'it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7',
+    'Referer': ref,
+    'Sec-Fetch-Dest': 'iframe', 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Site': 'cross-site',
+    'Upgrade-Insecure-Requests': '1'
+  };
+}
+function daddyFetchHeaders(ref) {
+  return {
+    'User-Agent': UA,
+    'Accept': '*/*',
+    'Accept-Language': 'it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7',
+    'Referer': ref,
+    'Origin': ref.replace(/\/$/, ''),
+    'Sec-Fetch-Dest': 'empty', 'Sec-Fetch-Mode': 'cors', 'Sec-Fetch-Site': 'cross-site',
+    'Upgrade-Insecure-Requests': '1'
+  };
+}
+function daddyFindM3u8(html) {
+  const s = String(html || '').replace(/\\\//g, '/');
+  const srcM = s.match(/(?:const|var|let)\s+SRC\s*=\s*["']([^"']+\.m3u8[^"']*)["']/i);
+  if (srcM && /^https?:\/\//i.test(srcM[1])) return srcM[1].trim();
+  const m = s.match(/https?:\/\/[^"'\s<>]+?\.m3u8[^"'\s<>]*/i);
+  return m ? m[0].trim() : null;
+}
+// PLAYER 3 di Daddy: pagina watch -> terzo pulsante player -> iframe premumtv/
+// dembed.st -> const SRC = "...index.m3u8" (edge.wedd48c.top/premium<id>/...).
+async function daddyPlayer3(id) {
+  const now = Date.now();
+  for (const base of DADDY_WATCH_BASES) {
+    try {
+      const r = await fetch(base + '/watch.php?id=' + id, { headers: daddyNavHeaders(base + '/') });
+      if (!r.ok) continue;
+      const html = await r.text();
+      const list = [];
+      for (const m of html.matchAll(/data-url=["']([^"']+)["']/gi)) list.push(m[1]);
+      let origin = base;
+      try { if (r.url) origin = new URL(r.url).origin; } catch (e) {}
+      const players = list.length ? list : [
+        origin + '/stream/stream-' + id + '.php',
+        origin + '/cast/stream-' + id + '.php',
+        origin + '/watch/stream-' + id + '.php'
+      ];
+      const p3 = players[2] || players[players.length - 1];
+      if (!p3) continue;
+      const pageUrl = /^https?:/i.test(p3) ? p3 : origin + (p3.startsWith('/') ? p3 : '/' + p3);
+      const pr = await fetch(pageUrl, { headers: daddyNavHeaders(base + '/') });
+      if (!pr.ok) continue;
+      const ph = await pr.text();
+      const ifm = ph.match(/<iframe[^>]+src=["']([^"']+)["']/i);
+      if (ifm) {
+        let iu = ifm[1];
+        if (iu.startsWith('//')) iu = 'https:' + iu;
+        else if (iu.startsWith('/')) iu = origin + iu;
+        if (/^https?:/i.test(iu)) {
+          const ir = await fetch(iu, { headers: daddyNavHeaders(pageUrl) });
+          if (ir.ok) {
+            const url = daddyFindM3u8(await ir.text());
+            if (url) {
+              let ref = 'https://dembed.st/';
+              try { ref = new URL(iu).origin + '/'; } catch (e) {}
+              return { url, ref, exp: now + 3 * 60 * 1000 };
+            }
+          }
+        }
+      }
+      const direct = daddyFindM3u8(ph);
+      if (direct) return { url: direct, ref: origin + '/', exp: now + 3 * 60 * 1000 };
+    } catch (e) {}
+  }
+  return null;
+}
+async function resolveDaddy(id) {
+  const now = Date.now();
+  const c = daddyCache.get(id);
+  if (c && c.exp > now) return c;
+  if (now - (daddyFail.get(id) || 0) < daddyFailTTL) throw new Error('daddy risoluzione in pausa dopo errore');
+  // Solo player 3 (dembed.st -> edge.wedd48c.top/premium<id>/index.m3u8).
+  const cand = await daddyPlayer3(id);
+  if (!cand) {
+    daddyFail.set(id, now);
+    throw new Error('player 3 daddy non trovato per il canale ' + id);
+  }
+  try {
+    await fetchDaddyPlaylist(cand.url, cand.ref);
+  } catch (e) {
+    daddyFail.set(id, now);
+    throw new Error('player 3 daddy KO: ' + (e && e.message ? e.message : String(e)));
+  }
+  daddyCache.set(id, cand);
+  return cand;
+}
+async function fetchDaddyPlaylist(url, ref) {
+  const r = await fetch(url, { headers: daddyFetchHeaders(ref) });
+  const txt = await r.text();
+  if (!r.ok || !txt.includes('#EXTM3U')) throw new Error('playlist daddy HTTP ' + r.status + ' ' + txt.slice(0, 60).replace(/\s+/g, ' '));
+  if (/#EXT-X-STREAM-INF/i.test(txt)) {
+    // master: prendi la prima variante e restituisci quella
+    const lines = txt.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      if (!lines[i].startsWith('#EXT-X-STREAM-INF')) continue;
+      for (let j = i + 1; j < lines.length; j++) {
+        const l = lines[j].trim();
+        if (!l || l.startsWith('#')) continue;
+        let abs; try { abs = new URL(l, url).toString(); } catch (e) { return { txt, url, ref }; }
+        return fetchDaddyPlaylist(abs, ref);
+      }
+    }
+  }
+  return { txt, url, ref };
+}
+async function getDaddyPlaylist(channelId) {
+  const ent = await resolveDaddy(channelId);
+  return fetchDaddyPlaylist(ent.url, ent.ref);
+}
+
 // --- server -----------------------------------------------------------------
 function sendText(res, status, text, headers) {
   res.writeHead(status, Object.assign({}, CORS, headers || {}, {
@@ -221,23 +366,87 @@ function sendText(res, status, text, headers) {
 const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') { res.writeHead(204, CORS); res.end(); return; }
   const here = new URL(req.url, 'http://localhost');
+  if (BRIDGE_TOKEN && here.searchParams.get('k') !== BRIDGE_TOKEN) {
+    sendText(res, 403, 'token ponte mancante o errato');
+    return;
+  }
   const ch = here.searchParams.get('ch');
   const seg = here.searchParams.get('seg');
+  const p = here.searchParams.get('p') || '';
+  const tokQ = BRIDGE_TOKEN ? '&k=' + encodeURIComponent(BRIDGE_TOKEN) : '';
+  // Indirizzo pubblico del ponte (per i link ?seg=...): usa PUBLIC_URL se
+  // impostata, altrimenti ricava schema e host dalla richiesta/proxy.
+  const PUBLIC = String(process.env.PUBLIC_URL || '').trim().replace(/\/+$/, '');
+  const proto = String(req.headers['x-forwarded-proto'] || (req.socket.encrypted ? 'https' : 'http')).split(',')[0].trim();
+  const prefix0 = PUBLIC || (proto + '://' + (req.headers['x-forwarded-host'] || req.headers.host || 'localhost'));
+
+  if (ch && p === 'daddy') {
+    try {
+      const { txt, url, ref } = await getDaddyPlaylist(ch);
+      const rq = '&r=' + encodeURIComponent(ref);
+      const mkSeg = (raw) => {
+        let abs; try { abs = new URL(raw, url).toString(); } catch (e) { return raw; }
+        return prefix0 + '/?p=daddy&seg=' + encodeURIComponent(abs) + rq + tokQ;
+      };
+      const out = txt.split(/\r?\n/).map((line) => {
+        const l = line.trim();
+        if (!l) return line;
+        if (l.startsWith('#')) {
+          return line.replace(/URI="([^"]+)"/g, (m0, u) => 'URI="' + mkSeg(u) + '"');
+        }
+        return mkSeg(l);
+      }).join('\n');
+      res.writeHead(200, Object.assign({}, CORS, {
+        'content-type': 'application/vnd.apple.mpegurl; charset=utf-8',
+        'cache-control': 'no-cache, no-store, must-revalidate',
+      }));
+      res.end(out);
+    } catch (e) {
+      sendText(res, 200, 'ponte daddy ERRORE: ' + (e && e.message ? e.message : String(e)));
+    }
+    return;
+  }
+
+  if (seg && p === 'daddy') {
+    let segHost = '';
+    try { segHost = new URL(seg).hostname.toLowerCase(); } catch (e) {}
+    if (!/^https:\/\//i.test(seg) || !daddyHostOk(segHost)) { sendText(res, 403, 'url segmento non consentito'); return; }
+    let ref = 'https://dembed.st/';
+    try {
+      const ru = new URL(here.searchParams.get('r') || '');
+      if (ru.protocol === 'https:' && daddyHostOk(ru.hostname)) ref = ru.origin + '/';
+    } catch (e) {}
+    const headers = daddyFetchHeaders(ref);
+    if (req.headers.range) headers['Range'] = req.headers.range;
+    try {
+      const up = await fetch(seg, { headers });
+      const h = Object.assign({}, CORS);
+      h['content-type'] = up.headers.get('content-type') || 'video/mp2t';
+      const len = up.headers.get('content-length');
+      if (len) h['content-length'] = len;
+      const cr = up.headers.get('content-range');
+      if (cr) h['content-range'] = cr;
+      h['accept-ranges'] = 'bytes';
+      h['cache-control'] = 'no-cache';
+      res.writeHead(up.status, h);
+      const buf = Buffer.from(await up.arrayBuffer());
+      res.end(buf);
+    } catch (e) {
+      sendText(res, 500, 'ponte daddy seg: ' + (e && e.message ? e.message : String(e)));
+    }
+    return;
+  }
 
   if (ch) {
     try {
       const { txt, base } = await getPlaylist(ch);
-      // Indirizzo pubblico del ponte (per i link ?seg=...): usa PUBLIC_URL se
-      // impostata, altrimenti ricava schema e host dalla richiesta/proxy.
-      const PUBLIC = String(process.env.PUBLIC_URL || '').trim().replace(/\/+$/, '');
-      const proto = String(req.headers['x-forwarded-proto'] || (req.socket.encrypted ? 'https' : 'http')).split(',')[0].trim();
-      const prefix = PUBLIC || (proto + '://' + (req.headers['x-forwarded-host'] || req.headers.host || 'localhost'));
+      const prefix = prefix0;
       const out = txt.split(/\r?\n/).map((line) => {
         const l = line.trim();
         if (!l || l.startsWith('#')) return line;
         let abs;
         try { abs = new URL(l, base).toString(); } catch (e) { return line; }
-        return prefix + '/?seg=' + encodeURIComponent(abs);
+        return prefix + '/?p=s4u&seg=' + encodeURIComponent(abs) + tokQ;
       }).join('\n');
       res.writeHead(200, Object.assign({}, CORS, {
         'content-type': 'application/vnd.apple.mpegurl; charset=utf-8',
@@ -282,7 +491,7 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  sendText(res, 200, 'Ponte Sports4U attivo.\nUso: ?ch=<canale> (es. SkySportBasket.it) oppure ?seg=<url segmento>');
+  sendText(res, 200, 'Ponte Sports4U/Daddy attivo.\nUso: ?p=s4u&ch=<canale> (es. SkySportBasket.it), ?p=daddy&ch=<id> (es. 869), ?seg=<url segmento>');
 });
 
 server.listen(PORT, '0.0.0.0', () => {
