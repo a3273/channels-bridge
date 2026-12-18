@@ -231,6 +231,9 @@ const DADDY_HOSTS = [
 const daddyCache = new Map();   // id -> { url, ref, exp }
 const daddyFail = new Map();   // id -> timestamp ultimo errore
 const daddyFailTTL = 10 * 1000;
+// v14.16b: traccia diagnostica per ?p=daddy&dbg=1&ch=<id>.
+let daddyTrace = [];
+function dt(msg) { if (daddyTrace.length < 120) daddyTrace.push(String(msg)); }
 
 function daddyHostOk(host) {
   const h = String(host || '').toLowerCase();
@@ -293,7 +296,8 @@ async function daddyPlayer2(id) {
   const now = Date.now();
   for (const base of DADDY_WATCH_BASES) {
     try {
-      const r = await fetch(base + '/watch.php?id=' + id, { headers: daddyNavHeaders(base + '/') });
+      const r = await fetch(base + '/watch.php?id=' + id, { headers: daddyNavHeaders(base + '/'), redirect: 'follow' });
+      dt('watch ' + base + ' -> HTTP ' + r.status + ' ' + (r.url || ''));
       if (!r.ok) continue;
       const html = await r.text();
       let origin = base;
@@ -303,25 +307,30 @@ async function daddyPlayer2(id) {
       const p2 = list.find((u) => /\/cast\/stream-\d+\.php/i.test(u)) || (origin + '/cast/stream-' + id + '.php');
       const pageUrl = /^https?:/i.test(p2) ? p2 : origin + (p2.startsWith('/') ? p2 : '/' + p2);
       const pr = await fetch(pageUrl, { headers: daddyNavHeaders(base + '/') });
+      dt('cast ' + pageUrl + ' -> HTTP ' + pr.status);
       if (!pr.ok) continue;
       const ph = await pr.text();
       const ifm = ph.match(/<iframe[^>]+src=["']([^"']+)["']/i);
-      if (!ifm) continue;
+      if (!ifm) { dt('iframe non trovato (' + ph.length + ' byte)'); continue; }
       let iu = ifm[1];
       if (iu.startsWith('//')) iu = 'https:' + iu;
       else if (iu.startsWith('/')) iu = origin + iu;
-      if (!/^https?:/i.test(iu)) continue;
+      if (!/^https?:/i.test(iu)) { dt('iframe url non valido: ' + iu.slice(0, 90)); continue; }
       const ir = await fetch(iu, { headers: daddyNavHeaders(pageUrl) });
+      dt('embed ' + iu.slice(0, 100) + ' -> HTTP ' + ir.status);
       if (!ir.ok) continue;
       const ih = await ir.text();
       const em = ih.match(/window\._econfig\s*=\s*["']([^"']+)["']/);
-      if (!em) continue;
+      if (!em) { dt('_econfig assente (' + ih.length + ' byte)'); continue; }
       const url = econfigDecode(em[1]);
-      if (!url) continue;
+      if (!url) { dt('_econfig non decodificata'); continue; }
+      dt('m3u8 ' + url.slice(0, 100));
       let ref = origin + '/';
       try { ref = new URL(iu).origin + '/'; } catch (e) {}
       return { url, ref, exp: now + 10 * 60 * 1000 };
-    } catch (e) {}
+    } catch (e) {
+      dt('errore ' + base + ': ' + (e && e.message ? e.message : String(e)));
+    }
   }
   return null;
 }
@@ -394,8 +403,30 @@ const server = http.createServer(async (req, res) => {
   const proto = String(req.headers['x-forwarded-proto'] || (req.socket.encrypted ? 'https' : 'http')).split(',')[0].trim();
   const prefix0 = PUBLIC || (proto + '://' + (req.headers['x-forwarded-host'] || req.headers.host || 'localhost'));
 
+  if (p === 'daddy' && here.searchParams.get('dbg')) {
+    const id = String(here.searchParams.get('dbg') === '1' ? (ch || '') : (here.searchParams.get('dbg') || ch || '')).trim();
+    daddyTrace = [];
+    dt('node ' + process.version);
+    daddyCache.delete(id); daddyFail.delete(id);
+    let head = '';
+    try {
+      const { txt, url, ref } = await getDaddyPlaylist(id);
+      dt('playlist OK (' + txt.length + ' byte) da ' + String(url).slice(0, 100) + ' ref ' + ref);
+      head = 'DBG OK\n';
+    } catch (e) {
+      head = 'DBG ERRORE: ' + (e && e.message ? e.message : String(e)) + '\n';
+    }
+    try {
+      const ipr = await fetch('https://api.ipify.org?format=json', { signal: AbortSignal.timeout(6000) });
+      dt('ip uscita: ' + (await ipr.text()).slice(0, 60));
+    } catch (e) { dt('ip uscita: ? ' + (e && e.message)); }
+    sendText(res, 200, head + daddyTrace.join('\n') + '\n');
+    return;
+  }
+
   if (ch && p === 'daddy') {
     try {
+      daddyTrace = [];
       const { txt, url, ref } = await getDaddyPlaylist(ch);
       const rq = '&r=' + encodeURIComponent(ref);
       const mkSeg = (raw) => {
