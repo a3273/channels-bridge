@@ -3,15 +3,53 @@
 // Per host che eseguono un processo Node (Hostless, Railway, Botkeep, Waifly, VPS).
 // Fa gate + watch + playlist + segmenti Sports4U sempre dallo stesso IP.
 //
-// File unico per due provider (repo sports4u e repo daddy): il parametro p=
-// sceglie il provider, come nelle URL dei repo (/live?ch=...&p=...).
+// File unico per tre provider (repo sports4u, repo daddy e canali ntv): il
+// parametro p= sceglie il provider, come nelle URL dei repo (/live?ch=...&p=...).
 // Uso Sports4U (p=s4u; se p manca vale s4u, per compatibilita'):
 //   http://<host>/?p=s4u&ch=SkySportBasket.it            -> playlist HLS
 //   http://<host>/?p=s4u&seg=<url-segmento>              -> segmento video
 // Uso Daddy:
 //   http://<host>/?p=daddy&ch=869                        -> playlist HLS
 //   http://<host>/?p=daddy&seg=<url-segmento>&r=<referer> -> segmento video
+// Uso NTV (v3):
+//   http://<host>/?p=ntv&ch=877                          -> playlist HLS
+//   (segmenti lasciati DIRETTI su chunk.tvnow247.today: il token nell'URL li
+//    autorizza, niente referer ne' proxy -> zero banda Hostless)
 // Con BRIDGE_TOKEN impostata (env), aggiungere &k=<token> a ogni richiesta.
+//
+// v3 (2026-12-19) - NTV VIA PONTE + DADDY RESILIENTE:
+//   - ?p=ntv&ch=<id>: resolve API chat.cfbu247.sbs -> playlist HLS. L'API NTV
+//     conta gli SWITCH CANALE per IP ('too many channel switches' -> 429 ->
+//     'temporarily banned'): dal ponte l'IP e' fisso e gli switch sono pochi,
+//     con THROTTLE (min 3s tra switch, coda max 8s), cache token 30 minuti e
+//     single-flight. La playlist torna con i segmenti DIRETTI (verificato: il
+//     token nell'URL non richiede referer ne' IP fisso)
+//   - daddy: alla caduta playlist (403/404 = token ?s= legato all'IP morto o
+//     edge morto) si ri-risolve da ZERO fino a 2 volte con backoff 1.2s
+//     (nuovo edge + nuovo token ad ogni tentativo)
+//   - rimossi hdm1.net/wideiptv.top dalla whitelist daddy (fastpath eliminato)
+//
+// v2 (2026-12-19) - PONTI ROBUSTI:
+//   - GET /health (o ?health=1): JSON con versione, uptime, stato gate/cache e
+//     statistiche. Il worker lo pinga dal cron ogni 5 minuti: Hostless non si
+//     addormenta e un ponte in cooldown torna attivo appena risponde
+//   - streaming dei segmenti (pipe) invece del buffer intero: primo byte al
+//     player prima, memoria costante sui pezzi da 13 MB, timeout 30s e abort
+//     upstream se il client chiude la connessione
+//   - single-flight su feeds/watch/daddy: richieste in parallelo = 1 chiamata
+//     upstream, non N (la raffica alimenta i blocchi anti-burst)
+//   - watch: su 401 gate_required scarta il gate e lo riguadagna (come il
+//     browser e il worker), UNA volta
+//   - prune daddy: i verdetti probe (403/404/410) restano validi 45s (gli URL
+//     dei segmenti non cambiano tra una playlist e l'altra) e una prune pulita
+//     salta la successiva entro 30s: da N probe per aggiornamento a ~2
+//   - ?sf=N passa il feed sports4u scelto dal player; senza sf= si preferisce
+//     il feed H264 sano (come il worker v12.3)
+//   - getPlaylist: secondo feed di riserva se il primo e' 410 'provider ended'
+//   - cache daddy scartata quando l'URL risolto muore (403/404/410): prima
+//     restava KO fino a scadenza (10 minuti)
+//   - timeout su tutte le fetch upstream (prima un socket appeso bloccava il
+//     ponte per sempre)
 //
 // Avvio: node ponte-s4u-node.mjs   (porta: env PORT, default 3000)
 // Variabili: PORT, PUBLIC_URL, BRIDGE_TOKEN (opzionale: protegge il ponte).
@@ -19,6 +57,7 @@
 
 import http from 'node:http';
 import { webcrypto } from 'node:crypto';
+import { Readable } from 'node:stream';
 
 // Su Node 18 crypto non e' globale: usa quello di node:crypto.
 const crypto = globalThis.crypto || webcrypto;
@@ -32,6 +71,25 @@ const CORS = {
   'access-control-allow-headers': 'Range, User-Agent, Referer, Origin, Accept',
   'access-control-expose-headers': 'Content-Length, Content-Range, Accept-Ranges',
 };
+
+// v2: versione, statistiche e single-flight (richieste concorrenti sullo
+// stesso canale = una sola chiamata upstream).
+const PONTE_VER = 'ponte-s4u-node v3 (2026-12-19)';
+const stats = { plS4u: 0, plDaddy: 0, plNtv: 0, seg: 0, segBytes: 0, err: 0, health: 0 };
+const inflight = new Map();   // chiave -> promessa in corso
+function singleFlight(key, fn) {
+  const cur = inflight.get(key);
+  if (cur) return cur;
+  const p = (async () => { try { return await fn(); } finally { inflight.delete(key); } })();
+  inflight.set(key, p);
+  return p;
+}
+function sendJSON(res, status, obj) {
+  res.writeHead(status, Object.assign({}, CORS, {
+    'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-cache',
+  }));
+  res.end(JSON.stringify(obj));
+}
 
 // --- cache in memoria -------------------------------------------------------
 const gateCache = { clearance: '', until: 0 };
@@ -103,6 +161,7 @@ async function earnGate(playRef) {
     try {
       const rc = await fetch(BASE + '/api/gate/challenge', {
         method: 'POST', headers: apiHeaders(playRef, { 'Content-Type': 'application/json' }), body: '{}',
+        signal: AbortSignal.timeout(15000),
       });
       if (!rc.ok) { dbg += '|challenge HTTP ' + rc.status + ' ' + (await rc.text()).slice(0, 80); continue; }
       const d = (await rc.json()).data;
@@ -124,6 +183,7 @@ async function earnGate(playRef) {
       });
       const rv = await fetch(BASE + '/api/gate/verify', {
         method: 'POST', headers: apiHeaders(playRef, { 'Content-Type': 'application/json' }), body,
+        signal: AbortSignal.timeout(15000),
       });
       const vtxt = await rv.text();
       if (!rv.ok) { dbg += '|verify HTTP ' + rv.status + ' ' + vtxt.slice(0, 100); continue; }
@@ -144,38 +204,59 @@ async function getFeeds(channelId) {
   const now = Date.now();
   const e = feedsCache.get(channelId);
   if (e && now - e.t < FEEDS_TTL) return e.feeds;
-  const r = await fetch(BASE + '/api/streams/channels/' + encodeURIComponent(channelId) + '?lang=en&country=IT',
-    { headers: { 'User-Agent': UA, 'Accept': 'application/json', 'Referer': BASE + '/', 'Origin': BASE } });
-  if (!r.ok) throw new Error('feed Sports4U HTTP ' + r.status);
-  const j = await r.json();
-  const feeds = (j.data || []).filter((x) => x.ref).map((s) => ({
-    ref: String(s.ref), streamId: String(s.streamId || ''), name: String(s.name || ''),
-    quality: s.quality || '', hevc: !!s.hevc, health: (s.health && s.health.status) || 'unknown',
-  }));
-  if (!feeds.length) throw new Error('nessun feed Sports4U per ' + channelId);
-  const rank = (f) => (f.health === 'good' ? 100 : 0)
-    + (/uhd|2160/.test(String(f.quality)) ? 60 : /1080|fhd/.test(String(f.quality)) ? 50 :
-       /720/.test(String(f.quality)) ? 40 : /\bhd\b/.test(String(f.quality)) ? 35 : /raw/.test(String(f.quality)) ? 30 : 20)
-    + (f.hevc ? -12 : 0);
-  feeds.sort((a, b) => rank(b) - rank(a));
-  feedsCache.set(channelId, { feeds, t: now });
-  return feeds;
+  // v2: single-flight: richieste parallele sullo stesso canale = 1 fetch
+  return singleFlight('feeds:' + channelId, async () => {
+    const e2 = feedsCache.get(channelId);
+    if (e2 && Date.now() - e2.t < FEEDS_TTL) return e2.feeds;
+    const r = await fetch(BASE + '/api/streams/channels/' + encodeURIComponent(channelId) + '?lang=en&country=IT',
+      { headers: { 'User-Agent': UA, 'Accept': 'application/json', 'Referer': BASE + '/', 'Origin': BASE }, signal: AbortSignal.timeout(15000) });
+    if (!r.ok) throw new Error('feed Sports4U HTTP ' + r.status);
+    const j = await r.json();
+    const feeds = (j.data || []).filter((x) => x.ref).map((s) => ({
+      ref: String(s.ref), streamId: String(s.streamId || ''), name: String(s.name || ''),
+      quality: s.quality || '', hevc: !!s.hevc, health: (s.health && s.health.status) || 'unknown',
+    }));
+    if (!feeds.length) throw new Error('nessun feed Sports4U per ' + channelId);
+    const rank = (f) => (f.health === 'good' ? 100 : 0)
+      + (/uhd|2160/.test(String(f.quality)) ? 60 : /1080|fhd/.test(String(f.quality)) ? 50 :
+         /720/.test(String(f.quality)) ? 40 : /\bhd\b/.test(String(f.quality)) ? 35 : /raw/.test(String(f.quality)) ? 30 : 20)
+      + (f.hevc ? -12 : 0);
+    feeds.sort((a, b) => rank(b) - rank(a));
+    feedsCache.set(channelId, { feeds, t: Date.now() });
+    return feeds;
+  });
 }
 async function getTicket(feed, playRef, force) {
   const now = Date.now();
   const e = ticketCache.get(feed.ref);
   if (!force && e && e.until > now + 10000) return e.url;
-  const clearance = await earnGate(playRef);
-  const r = await fetch(BASE + '/api/watch', {
-    method: 'POST', headers: apiHeaders(playRef, { 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ ref: feed.ref, gate: clearance }),
+  // v2: single-flight: il player chiede piu' segmenti in parallelo, ma serve
+  // UN solo /api/watch per ref (la raffica alimenta il blocco anti-burst).
+  return singleFlight('watch:' + feed.ref, async () => {
+    const e2 = ticketCache.get(feed.ref);
+    if (!force && e2 && e2.until > Date.now() + 10000) return e2.url;
+    let r = await fetch(BASE + '/api/watch', {
+      method: 'POST', headers: apiHeaders(playRef, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ ref: feed.ref, gate: await earnGate(playRef) }),
+      signal: AbortSignal.timeout(15000),
+    });
+    // v2: 401 gate_required = clearance rifiutata: scarta e riguadagna (come
+    // il browser e il worker), UNA volta.
+    if (r.status === 401) {
+      gateCache.clearance = ''; gateCache.until = 0;
+      r = await fetch(BASE + '/api/watch', {
+        method: 'POST', headers: apiHeaders(playRef, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ ref: feed.ref, gate: await earnGate(playRef) }),
+        signal: AbortSignal.timeout(15000),
+      });
+    }
+    if (!r.ok) throw new Error('watch Sports4U HTTP ' + r.status);
+    const j = await r.json();
+    const url = j && j.data && j.data.streamUrl;
+    if (!url) throw new Error('watch Sports4U senza streamUrl');
+    ticketCache.set(feed.ref, { url, until: Date.now() + TICKET_TTL });
+    return url;
   });
-  if (!r.ok) throw new Error('watch Sports4U HTTP ' + r.status);
-  const j = await r.json();
-  const url = j && j.data && j.data.streamUrl;
-  if (!url) throw new Error('watch Sports4U senza streamUrl');
-  ticketCache.set(feed.ref, { url, until: now + TICKET_TTL });
-  return url;
 }
 function absEdge(raw) {
   if (/^https?:\/\//i.test(raw)) return [raw];
@@ -184,36 +265,50 @@ function absEdge(raw) {
   for (let i = 1; i <= 10; i++) out.push('https://edge' + i + '.sports4u.st' + path);
   return out;
 }
-async function getPlaylist(channelId) {
+// v2: ?sf=N sceglie il feed N (come il worker); senza sf= si preferisce il
+// feed H264 sano (il feeds[0] puo' essere HEVC: su TV senza supporto = schermo
+// nero, come il worker v12.3). Se il feed scelto e' 410 'provider ended' si
+// prova il successivo (max 2).
+function pickFeed(feeds, sfN) {
+  if (sfN >= 1 && sfN <= feeds.length) return feeds[sfN - 1];
+  const h264 = feeds.find((f) => !f.hevc && (!f.health || !/bad/i.test(f.health)));
+  return h264 || feeds[0];
+}
+async function getPlaylist(channelId, sfN) {
+  const deadline = Date.now() + 22000;   // v2: il worker aspetta max 25s
   const feeds = await getFeeds(channelId);
-  const feed = feeds[0];
-  const playRef = BASE + '/play/channel/' + encodeURIComponent(channelId) + '?copy=' + encodeURIComponent(feed.streamId);
+  const feed = pickFeed(feeds, sfN);
+  const others = (sfN ? [] : feeds.filter((f) => f !== feed).slice(0, 1));
   let lastErr = '';
   // Il biglietto vale sull'edge indicato dall'URL restituito da watch: si prova
   // PRIMA quello, poi (se serve) gli altri edge. Sul 410 'provider ended' del
   // proprio edge si aspetta un attimo e si prende un biglietto nuovo: a volte
   // il provider riparte dopo pochi secondi (visto su Tennis e Max).
-  for (let t = 0; t < 4; t++) {
-    if (t) await sleep(1000 * t);
-    let tk;
-    try { tk = await getTicket(feed, playRef, t > 0); }
-    catch (e) { lastErr = e && e.message ? e.message : String(e); continue; }
-    const cand = [tk].concat(absEdge(tk).filter((x) => x !== tk));
-    let retry = false;
-    for (const u of cand) {
-      try {
-        const r = await fetch(u, { headers: edgeHeaders(playRef) });
-        const txt = await r.text();
-        if (r.ok && txt.includes('#EXTM3U')) return { txt, base: u, playRef };
-        lastErr = 'HTTP ' + r.status + ' ' + txt.slice(0, 60).replace(/\s+/g, ' ');
-        if (r.status === 410) {
-          retry = true;
-          if (u === tk) break; // l'edge del biglietto dice 'provider ended'
-          continue;
-        }
-      } catch (e) { lastErr = e && e.message ? e.message : String(e); }
+  for (const f of [feed].concat(others)) {
+    const playRef = BASE + '/play/channel/' + encodeURIComponent(channelId) + '?copy=' + encodeURIComponent(f.streamId);
+    for (let t = 0; t < 4; t++) {
+      if (Date.now() >= deadline) throw new Error('playlist Sports4U KO (tempo scaduto): ' + lastErr);
+      if (t) await sleep(1000 * t);
+      let tk;
+      try { tk = await getTicket(f, playRef, t > 0); }
+      catch (e) { lastErr = e && e.message ? e.message : String(e); continue; }
+      const cand = [tk].concat(absEdge(tk).filter((x) => x !== tk));
+      let retry = false;
+      for (const u of cand) {
+        try {
+          const r = await fetch(u, { headers: edgeHeaders(playRef), signal: AbortSignal.timeout(12000) });
+          const txt = await r.text();
+          if (r.ok && txt.includes('#EXTM3U')) return { txt, base: u, playRef };
+          lastErr = 'HTTP ' + r.status + ' ' + txt.slice(0, 60).replace(/\s+/g, ' ');
+          if (r.status === 410) {
+            retry = true;
+            if (u === tk) break; // l'edge del biglietto dice 'provider ended'
+            continue;
+          }
+        } catch (e) { lastErr = e && e.message ? e.message : String(e); }
+      }
+      if (!retry) break;
     }
-    if (!retry) break;
   }
   throw new Error('playlist Sports4U KO: ' + lastErr);
 }
@@ -221,16 +316,17 @@ async function getPlaylist(channelId) {
 // --- DADDY (stesso IP per resolve, playlist e segmenti) ---------------------
 const DADDY_WATCH_BASES = ['https://dlstreams.pk', 'https://thedaddy.pk', 'https://thedaddy.li'];
 const DADDY_HOSTS = [
-  'hdm1.net','wideiptv.top','dembed.st','thedaddy.li','thedaddy.pk','wedd48c.top',
-  'dlstreams.pk','dlstreams.top','reportswop.net','7odxv0l067ka.net',
-  'newkso.ru','enviromentalanimal.horse','soyspace.cyou','dlstreams.top','ksohls.ru',
-  'daddylive.app','dlive.sx','iosplayer.ru','ilovetoplay.xyz','waterera.net',
+  'dembed.st','thedaddy.li','thedaddy.pk','wedd48c.top',
+  'dlstreams.pk','reportswop.net','7odxv0l067ka.net',
+  'daddylive.app','newkso.ru','enviromentalanimal.horse','soyspace.cyou',
+  'ksohls.ru','iosplayer.ru','ilovetoplay.xyz','waterera.net',
   'livelive24.com','romponalis.st','hitsplay.fun','dvalna.ru','codepcplay.fun',
   'assetrage.net','tiestep.top','icelanders.st','epiembeds.online'
 ];
 const daddyCache = new Map();   // id -> { url, ref, exp }
 const daddyFail = new Map();   // id -> timestamp ultimo errore
 const daddyFailTTL = 10 * 1000;
+const DADDY_PL_ATTEMPTS = 3;    // v3: resolve+playlist, con re-resolve da zero
 // v14.16b: traccia diagnostica per ?p=daddy&dbg=1&ch=<id>.
 let daddyTrace = [];
 function dt(msg) { if (daddyTrace.length < 120) daddyTrace.push(String(msg)); }
@@ -296,7 +392,7 @@ async function daddyPlayer2(id) {
   const now = Date.now();
   for (const base of DADDY_WATCH_BASES) {
     try {
-      const r = await fetch(base + '/watch.php?id=' + id, { headers: daddyNavHeaders(base + '/'), redirect: 'follow' });
+      const r = await fetch(base + '/watch.php?id=' + id, { headers: daddyNavHeaders(base + '/'), redirect: 'follow', signal: AbortSignal.timeout(10000) });
       dt('watch ' + base + ' -> HTTP ' + r.status + ' ' + (r.url || ''));
       if (!r.ok) continue;
       const html = await r.text();
@@ -306,7 +402,7 @@ async function daddyPlayer2(id) {
       for (const m of html.matchAll(/data-url=["']([^"']+)["']/gi)) list.push(m[1]);
       const p2 = list.find((u) => /\/cast\/stream-\d+\.php/i.test(u)) || (origin + '/cast/stream-' + id + '.php');
       const pageUrl = /^https?:/i.test(p2) ? p2 : origin + (p2.startsWith('/') ? p2 : '/' + p2);
-      const pr = await fetch(pageUrl, { headers: daddyNavHeaders(base + '/') });
+      const pr = await fetch(pageUrl, { headers: daddyNavHeaders(base + '/'), signal: AbortSignal.timeout(10000) });
       dt('cast ' + pageUrl + ' -> HTTP ' + pr.status);
       if (!pr.ok) continue;
       const ph = await pr.text();
@@ -316,7 +412,7 @@ async function daddyPlayer2(id) {
       if (iu.startsWith('//')) iu = 'https:' + iu;
       else if (iu.startsWith('/')) iu = origin + iu;
       if (!/^https?:/i.test(iu)) { dt('iframe url non valido: ' + iu.slice(0, 90)); continue; }
-      const ir = await fetch(iu, { headers: daddyNavHeaders(pageUrl) });
+      const ir = await fetch(iu, { headers: daddyNavHeaders(pageUrl), signal: AbortSignal.timeout(10000) });
       dt('embed ' + iu.slice(0, 100) + ' -> HTTP ' + ir.status);
       if (!ir.ok) continue;
       const ih = await ir.text();
@@ -339,23 +435,29 @@ async function resolveDaddy(id) {
   const c = daddyCache.get(id);
   if (c && c.exp > now) return c;
   if (now - (daddyFail.get(id) || 0) < daddyFailTTL) throw new Error('daddy risoluzione in pausa dopo errore');
-  // v14.16: player 2 (cast/_econfig), unica via Daddy senza Turnstile.
-  const cand = await daddyPlayer2(id);
-  if (!cand) {
-    daddyFail.set(id, now);
-    throw new Error('player 2 daddy non trovato per il canale ' + id);
-  }
-  try {
-    await fetchDaddyPlaylist(cand.url, cand.ref);
-  } catch (e) {
-    daddyFail.set(id, now);
-    throw new Error('player 2 daddy KO: ' + (e && e.message ? e.message : String(e)));
-  }
-  daddyCache.set(id, cand);
-  return cand;
+  // v2: single-flight: richieste parallele dello stesso canale = una sola
+  // catena di pagine watch/cast/embed verso Daddy.
+  return singleFlight('daddy:' + id, async () => {
+    const c2 = daddyCache.get(id);
+    if (c2 && c2.exp > Date.now()) return c2;
+    // v14.16: player 2 (cast/_econfig), unica via Daddy senza Turnstile.
+    const cand = await daddyPlayer2(id);
+    if (!cand) {
+      daddyFail.set(id, Date.now());
+      throw new Error('player 2 daddy non trovato per il canale ' + id);
+    }
+    try {
+      await fetchDaddyPlaylist(cand.url, cand.ref);
+    } catch (e) {
+      daddyFail.set(id, Date.now());
+      throw new Error('player 2 daddy KO: ' + (e && e.message ? e.message : String(e)));
+    }
+    daddyCache.set(id, cand);
+    return cand;
+  });
 }
 async function fetchDaddyPlaylist(url, ref) {
-  const r = await fetch(url, { headers: daddyFetchHeaders(ref) });
+  const r = await fetch(url, { headers: daddyFetchHeaders(ref), signal: AbortSignal.timeout(12000) });
   const txt = await r.text();
   if (!r.ok || !txt.includes('#EXTM3U')) throw new Error('playlist daddy HTTP ' + r.status + ' ' + txt.slice(0, 60).replace(/\s+/g, ' '));
   if (/#EXT-X-STREAM-INF/i.test(txt)) {
@@ -376,7 +478,38 @@ async function fetchDaddyPlaylist(url, ref) {
 // v14.16c: toglie dalla playlist i segmenti scaduti (403/404/410). Alcuni
 // canali Daddy lasciano in lista pezzi vecchi che il player non carica e
 // cosi' il video non parte (es. 869).
-async function pruneDaddyPlaylist(txt, url, ref) {
+// v2: i verdetti probe restano validi PROBE_TTL (gli URL dei segmenti sono gli
+// stessi tra una playlist e l'altra: si controllano solo i pezzi nuovi, ~2 per
+// aggiornamento invece di tutti) e una prune senza caduti salta la successiva
+// entro PRUNE_CLEAN_TTL.
+const probeVerdicts = new Map();   // absUrl -> {ok, t}
+const PROBE_TTL = 45 * 1000;
+const pruneCleanAt = new Map();    // channelId -> t ultima prune pulita
+const PRUNE_CLEAN_TTL = 30 * 1000;
+const pruneStat = { runs: 0, dropped: 0, probes: 0, probeCached: 0, skipped: 0 };
+async function probeSeg(u, url, ref) {
+  let abs; try { abs = new URL(u, url).toString(); } catch (e) { return true; }
+  const now = Date.now();
+  const c = probeVerdicts.get(abs);
+  if (c && now - c.t < PROBE_TTL) { pruneStat.probeCached++; return c.ok; }
+  pruneStat.probes++;
+  let ok = true;
+  try {
+    const r = await fetch(abs, {
+      headers: Object.assign(daddyFetchHeaders(ref), { Range: 'bytes=0-0' }),
+      signal: AbortSignal.timeout(6000),
+    });
+    try { if (r.body) await r.body.cancel(); } catch (e) {}
+    ok = r.status !== 403 && r.status !== 404 && r.status !== 410;
+  } catch (e) { ok = true; }
+  probeVerdicts.set(abs, { ok, t: Date.now() });
+  if (probeVerdicts.size > 500) {
+    const ks = Array.from(probeVerdicts.keys());
+    for (let i = 0; i < ks.length - 250; i++) probeVerdicts.delete(ks[i]);
+  }
+  return ok;
+}
+async function pruneDaddyPlaylist(txt, url, ref, id) {
   const lines = txt.split(/\r?\n/);
   const headerRe = /^#(EXTM3U|EXT-X-(VERSION|MEDIA-SEQUENCE|TARGETDURATION|PLAYLIST-TYPE|INDEPENDENT-SEGMENTS|ALLOW-CACHE|START|DISCONTINUITY-SEQUENCE))/i;
   const head = [];
@@ -403,23 +536,22 @@ async function pruneDaddyPlaylist(txt, url, ref) {
     }
   }
   if (!entries.length) return { txt, dropped: 0 };
-  const probe = async (u) => {
-    let abs; try { abs = new URL(u, url).toString(); } catch (e) { return true; }
-    try {
-      const r = await fetch(abs, {
-        headers: Object.assign(daddyFetchHeaders(ref), { Range: 'bytes=0-0' }),
-        signal: AbortSignal.timeout(6000),
-      });
-      try { if (r.body) await r.body.cancel(); } catch (e) {}
-      return r.status !== 403 && r.status !== 404 && r.status !== 410;
-    } catch (e) { return true; }
-  };
-  const oks = await Promise.all(entries.map((e) => probe(e.uri)));
+  pruneStat.runs++;
+  if (id && Date.now() - (pruneCleanAt.get(id) || 0) < PRUNE_CLEAN_TTL) {
+    pruneStat.skipped++;
+    return { txt, dropped: 0 };
+  }
+  const oks = await Promise.all(entries.map((e) => probeSeg(e.uri, url, ref)));
   const keep = entries.filter((e, i) => oks[i]);
   const dropped = entries.length - keep.length;
-  if (!dropped || !keep.length) return { txt, dropped: 0 };
+  if (!dropped || !keep.length) {
+    if (!dropped && id) pruneCleanAt.set(id, Date.now());   // pulita: la prossima entro 30s si salta
+    return { txt, dropped: 0 };
+  }
+  pruneStat.dropped += dropped;
+  if (id) pruneCleanAt.delete(id);   // c'erano caduti: la prossima prune controlla davvero
   // media sequence: scala del numero di pezzi tolti in testa
-  const firstKept = entries.findIndex((e) => oks[entries.indexOf(e)]);
+  const firstKept = oks.findIndex((ok) => ok);
   const seqLine = head.findIndex((h) => /^#EXT-X-MEDIA-SEQUENCE:/i.test(h));
   if (seqLine >= 0) {
     const n = parseInt(head[seqLine].split(':')[1], 10);
@@ -439,8 +571,138 @@ async function pruneDaddyPlaylist(txt, url, ref) {
   return { txt: out.join('\n') + '\n', dropped };
 }
 async function getDaddyPlaylist(channelId) {
-  const ent = await resolveDaddy(channelId);
-  return fetchDaddyPlaylist(ent.url, ent.ref);
+  const id = String(channelId);
+  // v3: single-flight + cache daddy scartata quando l'URL risolto muore
+  // (403/404/410). Su caduta playlist si ri-risolve da ZERO (nuovo edge +
+  // nuovo token ?s=) fino a DADDY_PL_ATTEMPTS volte con backoff: il token
+  // e' legato all'IP che ha aperto l'embed, quindi un re-resolve dallo
+  // STESSO IP fisso del ponte guarisce quasi sempre.
+  return singleFlight('daddypl:' + id, async () => {
+    let lastErr = null;
+    for (let t = 0; t < DADDY_PL_ATTEMPTS; t++) {
+      if (t) await sleep(1200);
+      let ent;
+      try {
+        ent = await resolveDaddy(id);
+      } catch (e) {
+        lastErr = e;
+        daddyCache.delete(id); daddyFail.delete(id);
+        continue;
+      }
+      try {
+        return await fetchDaddyPlaylist(ent.url, ent.ref);
+      } catch (e) {
+        lastErr = e;
+        daddyCache.delete(id); daddyFail.delete(id);   // URL morto: forza re-resolve
+      }
+    }
+    throw new Error('daddy playlist KO dopo ' + DADDY_PL_ATTEMPTS + ' tentativi: ' + (lastErr && lastErr.message ? lastErr.message : String(lastErr)));
+  });
+}
+
+// --- NTV (IP fisso per il resolve; segmenti gia' diretti) ------------------
+// L'API https://chat.cfbu247.sbs/api/resolve-dlstream/<id> conta gli switch
+// canale PER IP: raffiche di ~10 switch -> 429 'too many channel switches'
+// -> 403 'temporarily banned' (verificato 19/12/2026). Dal ponte l'IP e'
+// fisso e gli switch sono pochissimi (cache 30' + single-flight), con
+// THROTTLE (min 3s tra switch) per non incendiarli comunque. La playlist ha
+// i segmenti GIA' DIRETTI su chunk.tvnow247.today: il token nell'URL li
+// autorizza senza referer ne' IP fisso -> il ponte NON li proxia.
+const NTV_API = 'https://chat.cfbu247.sbs/api/resolve-dlstream/';
+const NTV_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+const ntvTokenCache = new Map();   // id -> { m3u8, ref, t }
+const NTV_TOKEN_TTL = 30 * 60 * 1000;
+const ntvPlCache = new Map();      // id -> { txt, t }
+const NTV_PL_SWR = 5000;           // playlist identiche per 5s (seg R2 15')
+const NTV_SWITCH_GAP = 3000;        // min 3s tra due switch canale
+const ntvStats = { resolve: 0, err: 0, ban: 0, throttled: 0, pl: 0 };
+let ntvBanUntil = 0;                // pausa globale dopo 'temporarily banned'
+let ntvNextSwitch = 0;
+function ntvSwitchSlot() {
+  // sincrona: nessuna race tra chiamate concorrenti. Coda oltre 8s = rifiuto
+  const waitMs = Math.max(0, ntvNextSwitch - Date.now());
+  if (waitMs > 8000) { ntvStats.throttled++; return null; }
+  ntvNextSwitch = Math.max(Date.now(), ntvNextSwitch) + NTV_SWITCH_GAP;
+  return waitMs;
+}
+async function ntvResolve(id) {
+  const c = ntvTokenCache.get(id);
+  if (c && Date.now() - c.t < NTV_TOKEN_TTL) return c;
+  return singleFlight('ntvres:' + id, async () => {
+    const c2 = ntvTokenCache.get(id);
+    if (c2 && Date.now() - c2.t < NTV_TOKEN_TTL) return c2;
+    if (Date.now() < ntvBanUntil) throw new Error('ntv in pausa ban: riprova tra ' + Math.ceil((ntvBanUntil - Date.now()) / 1000) + 's');
+    const gap = ntvSwitchSlot();
+    if (gap === null) throw new Error('ntv coda switch piena (troppi canali diversi in fretta)');
+    if (gap) await sleep(gap);
+    ntvStats.resolve++;
+    let lastErr = '';
+    for (let t = 0; t < 2; t++) {
+      if (t) await sleep(2500);
+      try {
+        const r = await fetch(NTV_API + id, {
+          headers: {
+            'User-Agent': NTV_UA, 'Accept': '*/*',
+            'Accept-Language': 'it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7',
+            'Referer': 'https://tvnow247.today/', 'Origin': 'https://tvnow247.today',
+            'Sec-Fetch-Dest': 'empty', 'Sec-Fetch-Mode': 'cors', 'Sec-Fetch-Site': 'cross-site'
+          },
+          signal: AbortSignal.timeout(12000),
+        });
+        const body = await r.text();
+        if (!r.ok) {
+          let msg = ''; try { msg = (JSON.parse(body) || {}).error || ''; } catch (e) {}
+          lastErr = 'HTTP ' + r.status + (msg ? ' (' + msg + ')' : '');
+          if (r.status === 403 && /banned/i.test(msg)) {
+            ntvBanUntil = Date.now() + 30 * 1000; ntvStats.ban++;
+            throw new Error('ntv temporarily banned: pausa 30s');
+          }
+          if (r.status === 429 || r.status >= 500) continue;   // un retry
+          throw new Error('ntv resolve ' + lastErr);
+        }
+        const j = JSON.parse(body);
+        const m3u8 = j.m3u8 || j.proxyPlaylistUrl || j.proxyPlayerUrl;
+        if (!m3u8) { lastErr = 'risposta senza m3u8'; continue; }
+        const ent = { m3u8: String(m3u8), ref: j.referer || 'https://tvnow247.today/', t: Date.now() };
+        ntvTokenCache.set(id, ent);
+        if (ntvTokenCache.size > 60) ntvTokenCache.delete(ntvTokenCache.keys().next().value);
+        return ent;
+      } catch (e) {
+        const m = String(e && e.message ? e.message : e);
+        if (/banned|coda/.test(m)) throw e;
+        lastErr = m;
+      }
+    }
+    ntvStats.err++;
+    throw new Error('ntv resolve KO: ' + lastErr);
+  });
+}
+async function ntvPlaylist(id) {
+  const cached = ntvPlCache.get(id);
+  if (cached && Date.now() - cached.t < NTV_PL_SWR) return cached.txt;
+  return singleFlight('ntvpl:' + id, async () => {
+    const c2 = ntvPlCache.get(id);
+    if (c2 && Date.now() - c2.t < NTV_PL_SWR) return c2.txt;
+    const ent = await ntvResolve(id);
+    const r = await fetch(ent.m3u8, {
+      headers: {
+        'User-Agent': NTV_UA, 'Accept': '*/*',
+        'Accept-Language': 'it-IT,it;q=0.9',
+        'Referer': ent.ref, 'Origin': ent.ref.replace(/\/$/, ''),
+        'Sec-Fetch-Dest': 'empty', 'Sec-Fetch-Mode': 'cors'
+      },
+      signal: AbortSignal.timeout(12000),
+    });
+    const txt = await r.text();
+    if (!r.ok || !txt.includes('#EXTM3U')) {
+      ntvTokenCache.delete(id);   // token sporco: al prossimo giro re-risolve
+      throw new Error('ntv playlist HTTP ' + r.status + ' ' + txt.slice(0, 60).replace(/\s+/g, ' '));
+    }
+    ntvStats.pl++;
+    ntvPlCache.set(id, { txt, t: Date.now() });
+    if (ntvPlCache.size > 60) ntvPlCache.delete(ntvPlCache.keys().next().value);
+    return txt;
+  });
 }
 
 // --- server -----------------------------------------------------------------
@@ -450,12 +712,78 @@ function sendText(res, status, text, headers) {
   }));
   res.end(text);
 }
+// v2: streaming del segmento (pipe) invece del buffer intero: primo byte al
+// player prima e memoria costante anche sui pezzi da 13 MB. Timeout 30s e
+// abort dell'upstream se il client chiude la connessione a meta'.
+async function serveSeg(req, res, url, headers) {
+  const ac = new AbortController();
+  let clientGone = false;
+  const onGone = () => { clientGone = true; try { ac.abort(); } catch (e) {} };
+  res.on('close', onGone);
+  const timer = setTimeout(() => { try { ac.abort(); } catch (e) {} }, 30000);
+  try {
+    const up = await fetch(url, { headers, signal: ac.signal });
+    const h = Object.assign({}, CORS);
+    h['content-type'] = up.headers.get('content-type') || 'video/mp2t';
+    const len = up.headers.get('content-length');
+    if (len) h['content-length'] = len;
+    const cr = up.headers.get('content-range');
+    if (cr) h['content-range'] = cr;
+    h['accept-ranges'] = 'bytes';
+    h['cache-control'] = 'no-cache';
+    h['x-ponte'] = PONTE_VER;
+    res.writeHead(up.status, h);
+    if (!up.body) return;
+    stats.seg++;
+    let node = null;
+    try { node = Readable.fromWeb(up.body); } catch (e) { node = null; }
+    if (!node) {  // Node molto vecchio: fallback a buffer (come prima)
+      const buf = Buffer.from(await up.arrayBuffer());
+      stats.segBytes += buf.length;
+      res.end(buf);
+      return;
+    }
+    let bytes = 0;
+    await new Promise((resolve) => {
+      node.on('data', (c) => { bytes += c.length; });
+      node.on('error', () => { try { res.end(); } catch (e) {} resolve(); });
+      node.on('end', () => resolve());
+      node.pipe(res);
+    });
+    stats.segBytes += bytes;
+  } catch (e) {
+    stats.err++;
+    if (!clientGone && !res.headersSent) sendText(res, 502, 'ponte seg: ' + (e && e.message ? e.message : String(e)));
+    else { try { res.end(); } catch (e2) {} }
+  } finally {
+    clearTimeout(timer);
+    res.removeListener('close', onGone);
+  }
+}
 
 const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') { res.writeHead(204, CORS); res.end(); return; }
   const here = new URL(req.url, 'http://localhost');
   if (BRIDGE_TOKEN && here.searchParams.get('k') !== BRIDGE_TOKEN) {
     sendText(res, 403, 'token ponte mancante o errato');
+    return;
+  }
+  // v2: /health per il ping keep-warm del worker (nessuna chiamata upstream,
+  // costa solo il round trip). Accetta anche ?health=1 sugli host che
+  // riscrivono i percorsi.
+  if (here.pathname === '/health' || here.searchParams.get('health') === '1') {
+    stats.health++;
+    const now = Date.now();
+    sendJSON(res, 200, {
+      ok: true, ver: PONTE_VER, node: process.version,
+      uptimeS: Math.round(process.uptime()),
+      gate: { ok: !!gateCache.clearance && gateCache.until > now, remainS: Math.max(0, Math.round((gateCache.until - now) / 1000)) },
+      feeds: feedsCache.size, tickets: ticketCache.size,
+      daddy: daddyCache.size, daddyFail: daddyFail.size,
+      ntv: { token: ntvTokenCache.size, pl: ntvPlCache.size, ban: ntvStats.ban, throttled: ntvStats.throttled,
+        banRemainS: Math.max(0, Math.round((ntvBanUntil - Date.now()) / 1000)) },
+      prune: pruneStat, stats,
+    });
     return;
   }
   const ch = here.searchParams.get('ch');
@@ -471,7 +799,7 @@ const server = http.createServer(async (req, res) => {
   if (p === 'daddy' && here.searchParams.get('dbg')) {
     const id = String(here.searchParams.get('dbg') === '1' ? (ch || '') : (here.searchParams.get('dbg') || ch || '')).trim();
     daddyTrace = [];
-    dt('node ' + process.version);
+    dt(PONTE_VER + ' | node ' + process.version);
     daddyCache.delete(id); daddyFail.delete(id);
     let head = '';
     try {
@@ -493,7 +821,7 @@ const server = http.createServer(async (req, res) => {
     try {
       daddyTrace = [];
       const { txt: rawTxt, url, ref } = await getDaddyPlaylist(ch);
-      const pruned = await pruneDaddyPlaylist(rawTxt, url, ref);
+      const pruned = await pruneDaddyPlaylist(rawTxt, url, ref, String(ch));
       const txt = pruned.txt;
       if (pruned.dropped) dt('segmenti scaduti tolti: ' + pruned.dropped + '/' + (pruned.dropped + txt.split(/\r?\n/).filter((l) => l && !l.startsWith('#')).length));
       const rq = '&r=' + encodeURIComponent(ref);
@@ -509,12 +837,14 @@ const server = http.createServer(async (req, res) => {
         }
         return mkSeg(l);
       }).join('\n');
+      stats.plDaddy++;
       res.writeHead(200, Object.assign({}, CORS, {
         'content-type': 'application/vnd.apple.mpegurl; charset=utf-8',
         'cache-control': 'no-cache, no-store, must-revalidate',
       }));
       res.end(out);
     } catch (e) {
+      stats.err++;
       sendText(res, 200, 'ponte daddy ERRORE: ' + (e && e.message ? e.message : String(e)));
     }
     return;
@@ -531,28 +861,33 @@ const server = http.createServer(async (req, res) => {
     } catch (e) {}
     const headers = daddyFetchHeaders(ref);
     if (req.headers.range) headers['Range'] = req.headers.range;
+    await serveSeg(req, res, seg, headers);
+    return;
+  }
+
+  if (ch && p === 'ntv') {
     try {
-      const up = await fetch(seg, { headers });
-      const h = Object.assign({}, CORS);
-      h['content-type'] = up.headers.get('content-type') || 'video/mp2t';
-      const len = up.headers.get('content-length');
-      if (len) h['content-length'] = len;
-      const cr = up.headers.get('content-range');
-      if (cr) h['content-range'] = cr;
-      h['accept-ranges'] = 'bytes';
-      h['cache-control'] = 'no-cache';
-      res.writeHead(up.status, h);
-      const buf = Buffer.from(await up.arrayBuffer());
-      res.end(buf);
+      const txt = await ntvPlaylist(String(ch));
+      stats.plNtv++;
+      res.writeHead(200, Object.assign({}, CORS, {
+        'content-type': 'application/vnd.apple.mpegurl; charset=utf-8',
+        'cache-control': 'no-cache, no-store, must-revalidate',
+      }));
+      // segmenti gia' DIRETTI (chunk.tvnow247.today): nessuna riscrittura
+      res.end(txt);
     } catch (e) {
-      sendText(res, 500, 'ponte daddy seg: ' + (e && e.message ? e.message : String(e)));
+      stats.err++;
+      sendText(res, 200, 'ponte ntv ERRORE: ' + (e && e.message ? e.message : String(e)));
     }
     return;
   }
 
   if (ch) {
     try {
-      const { txt, base } = await getPlaylist(ch);
+      // v2: ?sf=N sceglie il feed (passthrough del worker)
+      const sfN = parseInt(here.searchParams.get('sf') || '0', 10) || 0;
+      const { txt, base } = await getPlaylist(ch, sfN);
+      stats.plS4u++;
       const prefix = prefix0;
       const out = txt.split(/\r?\n/).map((line) => {
         const l = line.trim();
@@ -567,6 +902,7 @@ const server = http.createServer(async (req, res) => {
       }));
       res.end(out);
     } catch (e) {
+      stats.err++;
       // 200 + testo: alcuni host (Hostless) sostituiscono i 502 con una pagina
       // generica, cosi' il messaggio d'errore vero arriva comunque al worker.
       sendText(res, 200, 'ponte s4u ERRORE: ' + (e && e.message ? e.message : String(e)));
@@ -585,26 +921,11 @@ const server = http.createServer(async (req, res) => {
     }
     const headers = edgeHeaders(playRef);
     if (req.headers.range) headers['Range'] = req.headers.range;
-    try {
-      const up = await fetch(seg, { headers });
-      const h = Object.assign({}, CORS);
-      h['content-type'] = up.headers.get('content-type') || 'video/mp2t';
-      const len = up.headers.get('content-length');
-      if (len) h['content-length'] = len;
-      const cr = up.headers.get('content-range');
-      if (cr) h['content-range'] = cr;
-      h['accept-ranges'] = 'bytes';
-      h['cache-control'] = 'no-cache';
-      res.writeHead(up.status, h);
-      const buf = Buffer.from(await up.arrayBuffer());
-      res.end(buf);
-    } catch (e) {
-      sendText(res, 500, 'ponte s4u seg: ' + (e && e.message ? e.message : String(e)));
-    }
+    await serveSeg(req, res, seg, headers);
     return;
   }
 
-  sendText(res, 200, 'Ponte Sports4U/Daddy attivo.\nUso: ?p=s4u&ch=<canale> (es. SkySportBasket.it), ?p=daddy&ch=<id> (es. 869), ?seg=<url segmento>');
+  sendText(res, 200, 'Ponte Sports4U/Daddy/NTV attivo (' + PONTE_VER + ').\nUso: ?p=s4u&ch=<canale> (es. SkySportBasket.it)[&sf=N], ?p=daddy&ch=<id> (es. 869), ?p=ntv&ch=<id> (es. 877), ?seg=<url segmento>, /health');
 });
 
 server.listen(PORT, '0.0.0.0', () => {
