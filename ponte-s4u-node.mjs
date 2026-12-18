@@ -373,6 +373,71 @@ async function fetchDaddyPlaylist(url, ref) {
   }
   return { txt, url, ref };
 }
+// v14.16c: toglie dalla playlist i segmenti scaduti (403/404/410). Alcuni
+// canali Daddy lasciano in lista pezzi vecchi che il player non carica e
+// cosi' il video non parte (es. 869).
+async function pruneDaddyPlaylist(txt, url, ref) {
+  const lines = txt.split(/\r?\n/);
+  const headerRe = /^#(EXTM3U|EXT-X-(VERSION|MEDIA-SEQUENCE|TARGETDURATION|PLAYLIST-TYPE|INDEPENDENT-SEGMENTS|ALLOW-CACHE|START|DISCONTINUITY-SEQUENCE))/i;
+  const head = [];
+  const entries = [];
+  let pre = [];
+  let cur = null;
+  for (const line of lines) {
+    const t = line.trim();
+    if (!t) continue;
+    if (t.startsWith('#')) {
+      if (!cur) {
+        if (!entries.length && pre.length === 0 && headerRe.test(t)) head.push(t);
+        else if (!cur && !/^#EXTINF/i.test(t)) pre.push(t);
+        else cur = { pre, tags: [t], uri: null };
+      } else {
+        cur.tags.push(t);
+      }
+    } else {
+      if (!cur) cur = { pre, tags: [], uri: null };
+      cur.uri = t;
+      entries.push(cur);
+      pre = [];
+      cur = null;
+    }
+  }
+  if (!entries.length) return { txt, dropped: 0 };
+  const probe = async (u) => {
+    let abs; try { abs = new URL(u, url).toString(); } catch (e) { return true; }
+    try {
+      const r = await fetch(abs, {
+        headers: Object.assign(daddyFetchHeaders(ref), { Range: 'bytes=0-0' }),
+        signal: AbortSignal.timeout(6000),
+      });
+      try { if (r.body) await r.body.cancel(); } catch (e) {}
+      return r.status !== 403 && r.status !== 404 && r.status !== 410;
+    } catch (e) { return true; }
+  };
+  const oks = await Promise.all(entries.map((e) => probe(e.uri)));
+  const keep = entries.filter((e, i) => oks[i]);
+  const dropped = entries.length - keep.length;
+  if (!dropped || !keep.length) return { txt, dropped: 0 };
+  // media sequence: scala del numero di pezzi tolti in testa
+  const firstKept = entries.findIndex((e) => oks[entries.indexOf(e)]);
+  const seqLine = head.findIndex((h) => /^#EXT-X-MEDIA-SEQUENCE:/i.test(h));
+  if (seqLine >= 0) {
+    const n = parseInt(head[seqLine].split(':')[1], 10);
+    if (Number.isFinite(n)) head[seqLine] = '#EXT-X-MEDIA-SEQUENCE:' + (n + firstKept);
+  }
+  let first = true;
+  const out = head.slice();
+  for (const e of keep) {
+    for (const p of e.pre) {
+      if (first && /^#EXT-X-DISCONTINUITY$/i.test(p.trim())) continue;
+      out.push(p);
+    }
+    for (const t of e.tags) out.push(t);
+    out.push(e.uri);
+    first = false;
+  }
+  return { txt: out.join('\n') + '\n', dropped };
+}
 async function getDaddyPlaylist(channelId) {
   const ent = await resolveDaddy(channelId);
   return fetchDaddyPlaylist(ent.url, ent.ref);
@@ -427,7 +492,10 @@ const server = http.createServer(async (req, res) => {
   if (ch && p === 'daddy') {
     try {
       daddyTrace = [];
-      const { txt, url, ref } = await getDaddyPlaylist(ch);
+      const { txt: rawTxt, url, ref } = await getDaddyPlaylist(ch);
+      const pruned = await pruneDaddyPlaylist(rawTxt, url, ref);
+      const txt = pruned.txt;
+      if (pruned.dropped) dt('segmenti scaduti tolti: ' + pruned.dropped + '/' + (pruned.dropped + txt.split(/\r?\n/).filter((l) => l && !l.startsWith('#')).length));
       const rq = '&r=' + encodeURIComponent(ref);
       const mkSeg = (raw) => {
         let abs; try { abs = new URL(raw, url).toString(); } catch (e) { return raw; }
