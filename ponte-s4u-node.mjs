@@ -219,10 +219,10 @@ async function getPlaylist(channelId) {
 }
 
 // --- DADDY (stesso IP per resolve, playlist e segmenti) ---------------------
-const DADDY_WATCH_BASES = ['https://thedaddy.pk', 'https://thedaddy.li'];
+const DADDY_WATCH_BASES = ['https://dlstreams.pk', 'https://thedaddy.pk', 'https://thedaddy.li'];
 const DADDY_HOSTS = [
   'hdm1.net','wideiptv.top','dembed.st','thedaddy.li','thedaddy.pk','wedd48c.top',
-  'dlstreams.pk','dlstreams.top',
+  'dlstreams.pk','dlstreams.top','reportswop.net','7odxv0l067ka.net',
   'newkso.ru','enviromentalanimal.horse','soyspace.cyou','dlstreams.top','ksohls.ru',
   'daddylive.app','dlive.sx','iosplayer.ru','ilovetoplay.xyz','waterera.net',
   'livelive24.com','romponalis.st','hitsplay.fun','dvalna.ru','codepcplay.fun',
@@ -236,9 +236,11 @@ function daddyHostOk(host) {
   const h = String(host || '').toLowerCase();
   return DADDY_HOSTS.some((d) => h === d || h.endsWith('.' + d));
 }
+// v14.16: l'embed reportswop rifiuta Chrome/124 Windows (403): per Daddy usa Chrome 138.
+const DADDY_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36';
 function daddyNavHeaders(ref) {
   return {
-    'User-Agent': UA,
+    'User-Agent': DADDY_UA,
     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
     'Accept-Language': 'it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7',
     'Referer': ref,
@@ -248,7 +250,7 @@ function daddyNavHeaders(ref) {
 }
 function daddyFetchHeaders(ref) {
   return {
-    'User-Agent': UA,
+    'User-Agent': DADDY_UA,
     'Accept': '*/*',
     'Accept-Language': 'it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7',
     'Referer': ref,
@@ -264,49 +266,61 @@ function daddyFindM3u8(html) {
   const m = s.match(/https?:\/\/[^"'\s<>]+?\.m3u8[^"'\s<>]*/i);
   return m ? m[0].trim() : null;
 }
-// PLAYER 3 di Daddy: pagina watch -> terzo pulsante player -> iframe premumtv/
-// dembed.st -> const SRC = "...index.m3u8" (edge.wedd48c.top/premium<id>/...).
-async function daddyPlayer3(id) {
+// v14.16: decodifica window._econfig (4 parti, riordino [2,0,3,1],
+// togli il 4o carattere di ogni parte, base64 -> JSON).
+function econfigDecode(enc) {
+  try {
+    const s = Buffer.from(String(enc), 'base64').toString('latin1');
+    const n = 4, order = [2, 0, 3, 1], cl = Math.ceil(s.length / n);
+    const parts = [];
+    for (let i = 0; i < n; i++) parts.push(s.slice(i * cl, (i + 1) * cl));
+    const arr = new Array(n);
+    for (let i = 0; i < n; i++) {
+      const a = parts[i].slice(0, 3) + parts[i].slice(4);
+      arr[order[i]] = Buffer.from(a, 'base64').toString('latin1');
+    }
+    const joined = arr.join('');
+    let cfg = null;
+    try { cfg = JSON.parse(joined); }
+    catch (e1) { cfg = JSON.parse(Buffer.from(joined, 'base64').toString('utf8')); }
+    const u = cfg.stream_url || cfg.stream_url_nop2p || cfg.url_nop2p || '';
+    return /^https?:\/\//i.test(u) ? u.trim() : null;
+  } catch (e) { return null; }
+}
+// v14.16: PLAYER 2 (cast) di Daddy -> iframe embed -> _econfig -> HLS.
+// I segmenti richiedono il Referer dell'embed (es. https://reportswop.net/).
+async function daddyPlayer2(id) {
   const now = Date.now();
   for (const base of DADDY_WATCH_BASES) {
     try {
       const r = await fetch(base + '/watch.php?id=' + id, { headers: daddyNavHeaders(base + '/') });
       if (!r.ok) continue;
       const html = await r.text();
-      const list = [];
-      for (const m of html.matchAll(/data-url=["']([^"']+)["']/gi)) list.push(m[1]);
       let origin = base;
       try { if (r.url) origin = new URL(r.url).origin; } catch (e) {}
-      const players = list.length ? list : [
-        origin + '/stream/stream-' + id + '.php',
-        origin + '/cast/stream-' + id + '.php',
-        origin + '/watch/stream-' + id + '.php'
-      ];
-      const p3 = players[2] || players[players.length - 1];
-      if (!p3) continue;
-      const pageUrl = /^https?:/i.test(p3) ? p3 : origin + (p3.startsWith('/') ? p3 : '/' + p3);
+      const list = [];
+      for (const m of html.matchAll(/data-url=["']([^"']+)["']/gi)) list.push(m[1]);
+      const p2 = list.find((u) => /\/cast\/stream-\d+\.php/i.test(u)) || (origin + '/cast/stream-' + id + '.php');
+      const pageUrl = /^https?:/i.test(p2) ? p2 : origin + (p2.startsWith('/') ? p2 : '/' + p2);
       const pr = await fetch(pageUrl, { headers: daddyNavHeaders(base + '/') });
       if (!pr.ok) continue;
       const ph = await pr.text();
       const ifm = ph.match(/<iframe[^>]+src=["']([^"']+)["']/i);
-      if (ifm) {
-        let iu = ifm[1];
-        if (iu.startsWith('//')) iu = 'https:' + iu;
-        else if (iu.startsWith('/')) iu = origin + iu;
-        if (/^https?:/i.test(iu)) {
-          const ir = await fetch(iu, { headers: daddyNavHeaders(pageUrl) });
-          if (ir.ok) {
-            const url = daddyFindM3u8(await ir.text());
-            if (url) {
-              let ref = 'https://dembed.st/';
-              try { ref = new URL(iu).origin + '/'; } catch (e) {}
-              return { url, ref, exp: now + 3 * 60 * 1000 };
-            }
-          }
-        }
-      }
-      const direct = daddyFindM3u8(ph);
-      if (direct) return { url: direct, ref: origin + '/', exp: now + 3 * 60 * 1000 };
+      if (!ifm) continue;
+      let iu = ifm[1];
+      if (iu.startsWith('//')) iu = 'https:' + iu;
+      else if (iu.startsWith('/')) iu = origin + iu;
+      if (!/^https?:/i.test(iu)) continue;
+      const ir = await fetch(iu, { headers: daddyNavHeaders(pageUrl) });
+      if (!ir.ok) continue;
+      const ih = await ir.text();
+      const em = ih.match(/window\._econfig\s*=\s*["']([^"']+)["']/);
+      if (!em) continue;
+      const url = econfigDecode(em[1]);
+      if (!url) continue;
+      let ref = origin + '/';
+      try { ref = new URL(iu).origin + '/'; } catch (e) {}
+      return { url, ref, exp: now + 10 * 60 * 1000 };
     } catch (e) {}
   }
   return null;
@@ -316,17 +330,17 @@ async function resolveDaddy(id) {
   const c = daddyCache.get(id);
   if (c && c.exp > now) return c;
   if (now - (daddyFail.get(id) || 0) < daddyFailTTL) throw new Error('daddy risoluzione in pausa dopo errore');
-  // Solo player 3 (dembed.st -> edge.wedd48c.top/premium<id>/index.m3u8).
-  const cand = await daddyPlayer3(id);
+  // v14.16: player 2 (cast/_econfig), unica via Daddy senza Turnstile.
+  const cand = await daddyPlayer2(id);
   if (!cand) {
     daddyFail.set(id, now);
-    throw new Error('player 3 daddy non trovato per il canale ' + id);
+    throw new Error('player 2 daddy non trovato per il canale ' + id);
   }
   try {
     await fetchDaddyPlaylist(cand.url, cand.ref);
   } catch (e) {
     daddyFail.set(id, now);
-    throw new Error('player 3 daddy KO: ' + (e && e.message ? e.message : String(e)));
+    throw new Error('player 2 daddy KO: ' + (e && e.message ? e.message : String(e)));
   }
   daddyCache.set(id, cand);
   return cand;
