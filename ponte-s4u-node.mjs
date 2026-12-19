@@ -74,7 +74,7 @@ const CORS = {
 
 // v2: versione, statistiche e single-flight (richieste concorrenti sullo
 // stesso canale = una sola chiamata upstream).
-const PONTE_VER = 'ponte-s4u-node v3 (2026-12-19)';
+const PONTE_VER = 'ponte-s4u-node v4 (2026-12-19)';
 const stats = { plS4u: 0, plDaddy: 0, plNtv: 0, seg: 0, segBytes: 0, err: 0, health: 0 };
 const inflight = new Map();   // chiave -> promessa in corso
 function singleFlight(key, fn) {
@@ -614,14 +614,28 @@ const ntvTokenCache = new Map();   // id -> { m3u8, ref, t }
 const NTV_TOKEN_TTL = 30 * 60 * 1000;
 const ntvPlCache = new Map();      // id -> { txt, t }
 const NTV_PL_SWR = 5000;           // playlist identiche per 5s (seg R2 15')
-const NTV_SWITCH_GAP = 3000;        // min 3s tra due switch canale
+// v4: gap switch 5s (era 3s) e coda fino a 12s: i ban 'too many channel
+// switches' arrivavano gia' con l'uso normale (raffica di zapping)
+const NTV_SWITCH_GAP = 5000;        // min 5s tra due switch canale
+const NTV_SWITCH_QUEUE_MAX = 12000; // coda switch oltre 12s = rifiuto
+// v4: BACKOFF ESPOENZIALE sul ban. Il 30s fisso teneva l'IP Hostless in un
+// loop di ban (12 ban di fila il 19/12/2026: ogni risoluzione dopo la pausa
+// ribannava subito). Ora: 30s -> 2m -> 5m -> 10m (tetto). Il contatore si
+// azzera dopo 10 minuti dall'ultimo ban senza nuovi ban.
+const NTV_BAN_STEPS = [30, 120, 300, 600];
 const ntvStats = { resolve: 0, err: 0, ban: 0, throttled: 0, pl: 0 };
 let ntvBanUntil = 0;                // pausa globale dopo 'temporarily banned'
+let ntvBanCount = 0;                // ban consecutivi (per il backoff)
+let ntvLastBanAt = 0;
 let ntvNextSwitch = 0;
+function ntvBanWaitMs() {
+  const i = Math.min(ntvBanCount - 1, NTV_BAN_STEPS.length - 1);
+  return NTV_BAN_STEPS[Math.max(0, i)] * 1000;
+}
 function ntvSwitchSlot() {
-  // sincrona: nessuna race tra chiamate concorrenti. Coda oltre 8s = rifiuto
+  // sincrona: nessuna race tra chiamate concorrenti. Coda oltre 12s = rifiuto
   const waitMs = Math.max(0, ntvNextSwitch - Date.now());
-  if (waitMs > 8000) { ntvStats.throttled++; return null; }
+  if (waitMs > NTV_SWITCH_QUEUE_MAX) { ntvStats.throttled++; return null; }
   ntvNextSwitch = Math.max(Date.now(), ntvNextSwitch) + NTV_SWITCH_GAP;
   return waitMs;
 }
@@ -654,8 +668,12 @@ async function ntvResolve(id) {
           let msg = ''; try { msg = (JSON.parse(body) || {}).error || ''; } catch (e) {}
           lastErr = 'HTTP ' + r.status + (msg ? ' (' + msg + ')' : '');
           if (r.status === 403 && /banned/i.test(msg)) {
-            ntvBanUntil = Date.now() + 30 * 1000; ntvStats.ban++;
-            throw new Error('ntv temporarily banned: pausa 30s');
+            // v4: backoff esponenziale invece del 30s fisso
+            ntvBanCount = Math.min(ntvBanCount + 1, NTV_BAN_STEPS.length + 4);
+            ntvLastBanAt = Date.now();
+            const waitMs = ntvBanWaitMs();
+            ntvBanUntil = Date.now() + waitMs; ntvStats.ban++;
+            throw new Error('ntv temporarily banned: pausa ' + Math.round(waitMs / 1000) + 's (ban consecutivi: ' + ntvBanCount + ')');
           }
           if (r.status === 429 || r.status >= 500) continue;   // un retry
           throw new Error('ntv resolve ' + lastErr);
@@ -666,6 +684,8 @@ async function ntvResolve(id) {
         const ent = { m3u8: String(m3u8), ref: j.referer || 'https://tvnow247.today/', t: Date.now() };
         ntvTokenCache.set(id, ent);
         if (ntvTokenCache.size > 60) ntvTokenCache.delete(ntvTokenCache.keys().next().value);
+        // v4: risoluzione riuscita -> il backoff si scarica gradualmente
+        if (ntvBanCount > 0 && Date.now() - ntvLastBanAt > 10 * 60 * 1000) ntvBanCount = 0;
         return ent;
       } catch (e) {
         const m = String(e && e.message ? e.message : e);
@@ -781,7 +801,7 @@ const server = http.createServer(async (req, res) => {
       feeds: feedsCache.size, tickets: ticketCache.size,
       daddy: daddyCache.size, daddyFail: daddyFail.size,
       ntv: { token: ntvTokenCache.size, pl: ntvPlCache.size, ban: ntvStats.ban, throttled: ntvStats.throttled,
-        banRemainS: Math.max(0, Math.round((ntvBanUntil - Date.now()) / 1000)) },
+        banRemainS: Math.max(0, Math.round((ntvBanUntil - Date.now()) / 1000)), banBackoff: ntvBanCount },
       prune: pruneStat, stats,
     });
     return;
