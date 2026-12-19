@@ -74,7 +74,7 @@ const CORS = {
 
 // v2: versione, statistiche e single-flight (richieste concorrenti sullo
 // stesso canale = una sola chiamata upstream).
-const PONTE_VER = 'ponte-s4u-node v4 (2026-12-19)';
+const PONTE_VER = 'ponte-s4u-node v5 (2026-12-20)';
 const stats = { plS4u: 0, plDaddy: 0, plNtv: 0, seg: 0, segBytes: 0, err: 0, health: 0 };
 const inflight = new Map();   // chiave -> promessa in corso
 function singleFlight(key, fn) {
@@ -497,7 +497,8 @@ async function probeSeg(u, url, ref) {
   try {
     const r = await fetch(abs, {
       headers: Object.assign(daddyFetchHeaders(ref), { Range: 'bytes=0-0' }),
-      signal: AbortSignal.timeout(6000),
+      signal: AbortSignal.timeout(3500),   // v5: era 6s. Il worker v17 rivalida in linea:
+                                           // la prune non puo' trattenere la playlist per 6s
     });
     try { if (r.body) await r.body.cancel(); } catch (e) {}
     ok = r.status !== 403 && r.status !== 404 && r.status !== 410;
@@ -613,7 +614,9 @@ const NTV_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KH
 const ntvTokenCache = new Map();   // id -> { m3u8, ref, t }
 const NTV_TOKEN_TTL = 30 * 60 * 1000;
 const ntvPlCache = new Map();      // id -> { txt, t }
-const NTV_PL_SWR = 5000;           // playlist identiche per 5s (seg R2 15')
+const NTV_PL_SWR = 2000;           // v5: era 5s. Il worker v17 rivalida in linea a ogni ciclo
+                                   // del player: playlist del ponte stantie = delay. 2s = fresca
+                                   // sempre, con il single-flight che protegge la fonte.
 // v4: gap switch 5s (era 3s) e coda fino a 12s: i ban 'too many channel
 // switches' arrivavano gia' con l'uso normale (raffica di zapping)
 const NTV_SWITCH_GAP = 5000;        // min 5s tra due switch canale
