@@ -17,6 +17,18 @@
 //    autorizza, niente referer ne' proxy -> zero banda Hostless)
 // Con BRIDGE_TOKEN impostata (env), aggiungere &k=<token> a ogni richiesta.
 //
+// v6 (2026-12-23) - H264 GARANTITO + SEGMENTI SENZA TAGLI:
+//   - DADDY MASTER: la playlist master viene scelta la variante H264
+//     (CODECS avc1 o nessun codec dichiarato) invece della PRIMA in
+//     lista, che puo' essere HEVC = player senza supporto H265 = schermo
+//     nero. E' la 'tecnologia' di conversione lato ponte: i segmenti H264
+//     esistono gia' nel master, si sceglie la variante giusta.
+//   - SERVSEG TIMEOUT IDLE: prima un timer FISSO di 30s abortiva i
+//     segmenti grandi ma lenti a meta' corpo (13MB a 400KB/s = 33s =
+//     pezzo troncato = mini-scatti e freeze durante lo stream). Ora si
+//     abortisce solo se NON arrivano byte per 15s (tetto totale 90s):
+//     un pezzo che SCORRE, per quanto lento, non viene mai tagliato.
+//
 // v3 (2026-12-19) - NTV VIA PONTE + DADDY RESILIENTE:
 //   - ?p=ntv&ch=<id>: resolve API chat.cfbu247.sbs -> playlist HLS. L'API NTV
 //     conta gli SWITCH CANALE per IP ('too many channel switches' -> 429 ->
@@ -74,7 +86,7 @@ const CORS = {
 
 // v2: versione, statistiche e single-flight (richieste concorrenti sullo
 // stesso canale = una sola chiamata upstream).
-const PONTE_VER = 'ponte-s4u-node v5 (2026-12-20)';
+const PONTE_VER = 'ponte-s4u-node v6 (2026-12-23)';
 const stats = { plS4u: 0, plDaddy: 0, plNtv: 0, seg: 0, segBytes: 0, err: 0, health: 0 };
 const inflight = new Map();   // chiave -> promessa in corso
 function singleFlight(key, fn) {
@@ -461,16 +473,27 @@ async function fetchDaddyPlaylist(url, ref) {
   const txt = await r.text();
   if (!r.ok || !txt.includes('#EXTM3U')) throw new Error('playlist daddy HTTP ' + r.status + ' ' + txt.slice(0, 60).replace(/\s+/g, ' '));
   if (/#EXT-X-STREAM-INF/i.test(txt)) {
-    // master: prendi la prima variante e restituisci quella
+    // v6: master con piu' varianti: si preferisce la variante H264
+    // (CODECS avc1 o assente) invece della PRIMA in lista, che puo'
+    // essere HEVC: player senza supporto H265 = schermo nero. Se tutte
+    // le varianti sono HEVC si prende la prima (meglio del buio).
     const lines = txt.split(/\r?\n/);
-    for (let i = 0; i < lines.length; i++) {
-      if (!lines[i].startsWith('#EXT-X-STREAM-INF')) continue;
-      for (let j = i + 1; j < lines.length; j++) {
-        const l = lines[j].trim();
-        if (!l || l.startsWith('#')) continue;
-        let abs; try { abs = new URL(l, url).toString(); } catch (e) { return { txt, url, ref }; }
-        return fetchDaddyPlaylist(abs, ref);
+    const variants = [];
+    let pending = null;
+    for (const raw of lines) {
+      const l = raw.trim();
+      if (!l) continue;
+      if (l.startsWith('#EXT-X-STREAM-INF')) { pending = l; continue; }
+      if (l.startsWith('#')) continue;
+      if (pending != null) {
+        variants.push({ uri: l, hevc: /(hevc|hvc1|hev1|h265|dvh)/i.test(pending) });
+        pending = null;
       }
+    }
+    if (variants.length) {
+      const pick = variants.find((v) => !v.hevc) || variants[0];
+      let abs; try { abs = new URL(pick.uri, url).toString(); } catch (e) { return { txt, url, ref }; }
+      return fetchDaddyPlaylist(abs, ref);
     }
   }
   return { txt, url, ref };
@@ -743,7 +766,19 @@ async function serveSeg(req, res, url, headers) {
   let clientGone = false;
   const onGone = () => { clientGone = true; try { ac.abort(); } catch (e) {} };
   res.on('close', onGone);
-  const timer = setTimeout(() => { try { ac.abort(); } catch (e) {} }, 30000);
+  // v6: TIMEOUT IDLE-BASED. Prima: timer FISSO di 30s che abortiva anche i
+  // segmenti grandi ma lenti a meta' corpo (13MB a 400KB/s = 33s) = pezzo
+  // troncato = mini-scatti. Ora: 30s per gli header, poi si abortisce SOLO
+  // se non arrivano byte per 15s (ogni chunk riarma il timer), tetto
+  // totale 90s. Un pezzo che scorre, per quanto lento, non viene tagliato.
+  const t0Seg = Date.now();
+  const SEG_TOTAL_MS = 90000, SEG_IDLE_MS = 15000, SEG_HDR_MS = 30000;
+  let timer = setTimeout(() => { try { ac.abort(); } catch (e) {} }, SEG_HDR_MS);
+  const armIdle = () => {
+    clearTimeout(timer);
+    if (Date.now() - t0Seg >= SEG_TOTAL_MS) { try { ac.abort(); } catch (e) {} return; }
+    timer = setTimeout(() => { try { ac.abort(); } catch (e) {} }, SEG_IDLE_MS);
+  };
   try {
     const up = await fetch(url, { headers, signal: ac.signal });
     const h = Object.assign({}, CORS);
@@ -768,7 +803,8 @@ async function serveSeg(req, res, url, headers) {
     }
     let bytes = 0;
     await new Promise((resolve) => {
-      node.on('data', (c) => { bytes += c.length; });
+      armIdle();   // v6: dal primo byte in poi vale l'idle, non il fisso
+      node.on('data', (c) => { bytes += c.length; armIdle(); });
       node.on('error', () => { try { res.end(); } catch (e) {} resolve(); });
       node.on('end', () => resolve());
       node.pipe(res);
