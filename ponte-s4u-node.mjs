@@ -17,6 +17,16 @@
 //    autorizza, niente referer ne' proxy -> zero banda Hostless)
 // Con BRIDGE_TOKEN impostata (env), aggiungere &k=<token> a ogni richiesta.
 //
+// v7 (2026-12-25) - FIXER LOCALE H265->H264:
+//   - Se le variabili LOCAL_FIX_URL + LOCAL_FIX_TOKEN sono impostate, ogni
+//     segmento viene 'sbirciato' (primi 128KB): se il codec e' H265/HEVC il
+//     pezzo intero va in POST al riparatore locale (PC di casa con ffmpeg,
+//     stesso del worker: POST /fix?mode=auto, header x-fixer-token) e il
+//     player riceve H264. I pezzi H264 NON toccano il fixer: si servono in
+//     streaming esattamente come prima (peek di 128KB, poi pipe).
+//   - Fixer offline (PC spento / tunnel giu'): pezzo originale servito + 60s
+//     di pausa tra i tentativi. Contatori in /health (campo fixer).
+//
 // v6 (2026-12-23) - H264 GARANTITO + SEGMENTI SENZA TAGLI:
 //   - DADDY MASTER: la playlist master viene scelta la variante H264
 //     (CODECS avc1 o nessun codec dichiarato) invece della PRIMA in
@@ -64,7 +74,9 @@
 //     ponte per sempre)
 //
 // Avvio: node ponte-s4u-node.mjs   (porta: env PORT, default 3000)
-// Variabili: PORT, PUBLIC_URL, BRIDGE_TOKEN (opzionale: protegge il ponte).
+// Variabili: PORT, PUBLIC_URL, BRIDGE_TOKEN (opzionale: protegge il ponte),
+//   LOCAL_FIX_URL + LOCAL_FIX_TOKEN (opzionale: riparatore H265->H264, stesso
+//   server del worker resolvers).
 // Non servono dipendenze: solo Node 18 o piu' recente.
 
 import http from 'node:http';
@@ -84,9 +96,70 @@ const CORS = {
   'access-control-expose-headers': 'Content-Length, Content-Range, Accept-Ranges',
 };
 
+// v7: RIPARATORE LOCALE H265->H264 (stesso del worker resolvers). Se le due
+// variabili non sono impostate, il ponte serve i segmenti esattamente come
+// prima: il ramo fixer resta spento.
+const FIX_URL = String(process.env.LOCAL_FIX_URL || '').trim().replace(/\/+$/, '');
+const FIX_TOKEN = String(process.env.LOCAL_FIX_TOKEN || '');
+const FIXER_MAX_IN = 40 * 1024 * 1024;   // = MAX_INPUT del fixer
+const fixStat = { sent: 0, fixed: 0, fail: 0 };
+let fixDeadUntil = 0;   // fixer KO: niente tentativi fino a qui
+
+// Lettura del codec video da un segmento MPEG-TS (PMT: stream_type 0x1b =
+// H264, 0x24 = H265). Copia identica di quella del worker/fixer.
+function tsParseVideoCodec(b) {
+  try {
+    const nPkts = Math.min(Math.floor(b.length / 188), 140);
+    const pmtPids = new Set();
+    const has = { h264: false, h265: false, audio: false };
+    const sections = [];
+    for (let i = 0; i < nPkts; i++) {
+      const o = i * 188;
+      if (b[o] !== 0x47) continue;
+      const afc = (b[o + 3] >> 4) & 0x3;
+      if (afc === 0 || afc === 2) continue;
+      if ((b[o + 1] & 0x40) !== 0x40) continue;
+      let p = o + 4;
+      if (afc === 3) p += 1 + b[p];
+      if (p >= o + 188) continue;
+      p += 1 + b[p];
+      if (p + 8 > o + 188) continue;
+      const pid = ((b[o + 1] & 0x1f) << 8) | b[o + 2];
+      const secLen = ((b[p + 1] & 0x0f) << 8) | b[p + 2];
+      if (pid === 0) {
+        const end = Math.min(p + 3 + Math.max(0, secLen - 4), o + 188);
+        for (let q = p + 8; q + 4 <= end; q += 4) {
+          const prog = (b[q] << 8) | b[q + 1];
+          const pmt = ((b[q + 2] & 0x1f) << 8) | b[q + 3];
+          if (prog !== 0 && pmt) pmtPids.add(pmt);
+        }
+      } else sections.push({ pid, o: p, end: Math.min(p + 3 + Math.max(0, secLen - 4), o + 188) });
+    }
+    for (const sec of sections) {
+      if (!pmtPids.has(sec.pid)) continue;
+      let c = sec.o + 3 + 2 + 1 + 1 + 1 + 2;
+      if (c + 2 > sec.end) continue;
+      const pil = ((b[c] & 0x0f) << 8) | b[c + 1];
+      c += 2 + pil;
+      while (c + 5 <= sec.end) {
+        const st = b[c];
+        const esLen = ((b[c + 3] & 0x0f) << 8) | b[c + 4];
+        if (st === 0x1b) has.h264 = true;
+        else if (st === 0x24) has.h265 = true;
+        else if (st === 0x0f || st === 0x11) has.audio = true;
+        c += 5 + esLen;
+      }
+    }
+    if (has.h264 && has.h265) return 'both';
+    if (has.h264) return 'h264';
+    if (has.h265) return 'h265';
+    return 'unknown';
+  } catch (e) { return 'unknown'; }
+}
+
 // v2: versione, statistiche e single-flight (richieste concorrenti sullo
 // stesso canale = una sola chiamata upstream).
-const PONTE_VER = 'ponte-s4u-node v6 (2026-12-23)';
+const PONTE_VER = 'ponte-s4u-node v7 (2026-12-25)';
 const stats = { plS4u: 0, plDaddy: 0, plNtv: 0, seg: 0, segBytes: 0, err: 0, health: 0 };
 const inflight = new Map();   // chiave -> promessa in corso
 function singleFlight(key, fn) {
@@ -790,6 +863,95 @@ async function serveSeg(req, res, url, headers) {
     h['accept-ranges'] = 'bytes';
     h['cache-control'] = 'no-cache';
     h['x-ponte'] = PONTE_VER;
+    // v7: FIXER H264 (solo se configurato). Si sbirciano i primi 128KB: se il
+    // codec e' H265 il pezzo intero va al riparatore locale e torna H264;
+    // se e' H264 (il caso normale) si serve in streaming come sempre. Fixer
+    // offline -> originale + 60s di pausa.
+    if (FIX_URL && FIX_TOKEN && up.status === 200 && up.body && !req.headers.range
+        && Date.now() > fixDeadUntil && parseInt(len || '0', 10) <= FIXER_MAX_IN) {
+      try {
+        const rd = up.body.getReader();
+        const heads = []; let hn = 0;
+        while (hn < 131072) {
+          const { done, value } = await rd.read();
+          if (done) break;
+          heads.push(Buffer.from(value)); hn += value.length;
+        }
+        const headBuf = Buffer.concat(heads);
+        const codec = headBuf.length >= 188 ? tsParseVideoCodec(headBuf) : 'unknown';
+        if (codec === 'h265' || codec === 'both') {
+          const rest = []; let rn = 0;
+          while (true) {
+            const { done, value } = await rd.read();
+            if (done) break;
+            rest.push(Buffer.from(value)); rn += value.length;
+            if (rn > FIXER_MAX_IN) { try { rd.cancel(); } catch (e) {} break; }
+          }
+          const whole = Buffer.concat([headBuf].concat(rest));
+          fixStat.sent++;
+          let outBuf = null;
+          try {
+            const fr = await fetch(FIX_URL + '/fix?mode=auto', {
+              method: 'POST',
+              headers: { 'x-fixer-token': FIX_TOKEN, 'content-type': 'video/mp2t' },
+              body: whole, signal: AbortSignal.timeout(32000),
+            });
+            if (fr.ok) {
+              const b = Buffer.from(await fr.arrayBuffer());
+              if (b.length >= 188 && b[0] === 0x47) outBuf = b;
+            }
+          } catch (e) {}
+          if (outBuf) {
+            fixStat.fixed++;
+            stats.seg++; stats.segBytes += whole.length;
+            h['content-length'] = String(outBuf.length);
+            h['x-fixer'] = 'h264';
+            res.writeHead(200, h);
+            res.end(outBuf);
+            return;
+          }
+          fixStat.fail++;
+          fixDeadUntil = Date.now() + 60000;   // fixer offline: pausa 60s
+          stats.seg++; stats.segBytes += whole.length;
+          h['content-length'] = String(whole.length);
+          res.writeHead(up.status, h);
+          res.end(whole);
+          return;
+        }
+        // H264 sano (o codec ignoto): streaming come sempre, prima i byte gia' letti
+        stats.seg++;
+        res.writeHead(up.status, h);
+        if (headBuf.length) { try { res.write(headBuf); } catch (e) {} }
+        let bytes = headBuf.length;
+        await new Promise((resolve) => {
+          armIdle();
+          (async () => {
+            try {
+              while (!clientGone) {
+                const { done, value } = await rd.read();
+                if (done) break;
+                armIdle();
+                const c = Buffer.from(value);
+                bytes += c.length;
+                if (!res.write(c)) await new Promise((w) => res.once('drain', w));
+              }
+            } catch (e) {}
+            try { res.end(); } catch (e) {}
+            resolve();
+          })();
+        });
+        stats.segBytes += bytes;
+        return;
+      } catch (e) {
+        // peek fallita: il reader blocca il body, lo stream normale non si puo'
+        // piu' fare su questa risposta: errore pulito, il player ritenta.
+        stats.err++;
+        if (!clientGone && !res.headersSent)
+          sendText(res, 502, 'ponte seg fixer-peek: ' + (e && e.message ? e.message : String(e)));
+        else { try { res.end(); } catch (e2) {} }
+        return;
+      }
+    }
     res.writeHead(up.status, h);
     if (!up.body) return;
     stats.seg++;
@@ -842,6 +1004,8 @@ const server = http.createServer(async (req, res) => {
       ntv: { token: ntvTokenCache.size, pl: ntvPlCache.size, ban: ntvStats.ban, throttled: ntvStats.throttled,
         banRemainS: Math.max(0, Math.round((ntvBanUntil - Date.now()) / 1000)), banBackoff: ntvBanCount },
       prune: pruneStat, stats,
+      fixer: { on: !!(FIX_URL && FIX_TOKEN), sent: fixStat.sent, fixed: fixStat.fixed,
+        fail: fixStat.fail, offlineS: Math.max(0, Math.ceil((fixDeadUntil - Date.now()) / 1000)) },
     });
     return;
   }
