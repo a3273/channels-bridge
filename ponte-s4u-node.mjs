@@ -13,9 +13,22 @@
 //   http://<host>/?p=daddy&seg=<url-segmento>&r=<referer> -> segmento video
 // Uso NTV (v3):
 //   http://<host>/?p=ntv&ch=877                          -> playlist HLS
-//   (segmenti lasciati DIRETTI su chunk.tvnow247.today: il token nell'URL li
-//    autorizza, niente referer ne' proxy -> zero banda Hostless)
+//   (i segmenti restano DIRETTI su chunk.tvnow247.today: e' il WORKER v2.7
+//    che ora li rimappa sul proprio /seg = fixer/cache/retry attivi lì;
+//    il ponte resta solo per le playlist = zero banda Hostless per i seg ntv)
 // Con BRIDGE_TOKEN impostata (env), aggiungere &k=<token> a ogni richiesta.
+//
+// v8 (2026-12-26) - FIXER DI DEFAULT NEL CODICE (convergenza H265->PC):
+//   - I segmenti s4u serviti dal ponte NON passano dal worker: se il fixer
+//     vive solo nelle variabili del worker, questi flussi NON convergono mai
+//     sul PC (stessa storia delle variabili perse: v2.5/v2.6 del worker).
+//     Ora LOCAL_FIX_URL/LOCAL_FIX_TOKEN hanno un DEFAULT qui nel codice
+//     (stesso tunnel del worker): env assente = default, env '' = SPENTO,
+//     env impostata = quella. I pezzi H265 dei canali s4u vanno al PC e
+//     tornano H264 senza TOCCARE NESSUNA CONFIGURAZIONE.
+//   - Fixer: 413 (pezzo troppo grande) e 422 (senza video) NON mettono piu'
+//     il fixer in pausa (non e' un guasto del PC); pausa 45s SOLO su errori
+//     di rete/5xx (PC spento / tunnel giu').
 //
 // v7 (2026-12-25) - FIXER LOCALE H265->H264:
 //   - Se le variabili LOCAL_FIX_URL + LOCAL_FIX_TOKEN sono impostate, ogni
@@ -96,14 +109,21 @@ const CORS = {
   'access-control-expose-headers': 'Content-Length, Content-Range, Accept-Ranges',
 };
 
-// v7: RIPARATORE LOCALE H265->H264 (stesso del worker resolvers). Se le due
-// variabili non sono impostate, il ponte serve i segmenti esattamente come
-// prima: il ramo fixer resta spento.
-const FIX_URL = String(process.env.LOCAL_FIX_URL || '').trim().replace(/\/+$/, '');
-const FIX_TOKEN = String(process.env.LOCAL_FIX_TOKEN || '');
+// v7/v8: RIPARATORE LOCALE H265->H264 (stesso del worker resolvers).
+// v8: DEFAULT NEL CODICE (env assente = default qui sotto; env '' = SPENTO;
+// env impostata = quella del pannello). I segmenti s4u passano dal ponte, NON
+// dal worker: senza questo default i loro flussi H265 non convergebbero MAI
+// sul PC. Se cambi password: cambiala QUI, nel worker e nel avvia-fixer.bat.
+const LOCAL_FIX_URL_DEF = 'https://fixer.miofixer.ccwu.cc';
+const LOCAL_FIX_TOKEN_DEF = 'Fixer-2026-7Kq9xLm2';
+// hasOwnProperty: env vuota ('') = SPENTO, non default (stessa semantica del worker)
+const FIX_URL = (Object.prototype.hasOwnProperty.call(process.env, 'LOCAL_FIX_URL')
+  ? String(process.env.LOCAL_FIX_URL) : LOCAL_FIX_URL_DEF).trim().replace(/\/+$/, '');
+const FIX_TOKEN = (Object.prototype.hasOwnProperty.call(process.env, 'LOCAL_FIX_TOKEN')
+  ? String(process.env.LOCAL_FIX_TOKEN) : LOCAL_FIX_TOKEN_DEF);
 const FIXER_MAX_IN = 40 * 1024 * 1024;   // = MAX_INPUT del fixer
 const fixStat = { sent: 0, fixed: 0, fail: 0 };
-let fixDeadUntil = 0;   // fixer KO: niente tentativi fino a qui
+let fixDeadUntil = 0;   // fixer KO (rete/5xx): niente tentativi fino a qui (45s)
 
 // Lettura del codec video da un segmento MPEG-TS (PMT: stream_type 0x1b =
 // H264, 0x24 = H265). Copia identica di quella del worker/fixer.
@@ -159,7 +179,7 @@ function tsParseVideoCodec(b) {
 
 // v2: versione, statistiche e single-flight (richieste concorrenti sullo
 // stesso canale = una sola chiamata upstream).
-const PONTE_VER = 'ponte-s4u-node v7 (2026-12-25)';
+const PONTE_VER = 'ponte-s4u-node v8 (2026-12-26)';
 const stats = { plS4u: 0, plDaddy: 0, plNtv: 0, seg: 0, segBytes: 0, err: 0, health: 0 };
 const inflight = new Map();   // chiave -> promessa in corso
 function singleFlight(key, fn) {
@@ -890,13 +910,15 @@ async function serveSeg(req, res, url, headers) {
           const whole = Buffer.concat([headBuf].concat(rest));
           fixStat.sent++;
           let outBuf = null;
+          let noFix = false;   // v8: 413/422 = pezzo non trattabile, NON e' un guasto del PC
           try {
             const fr = await fetch(FIX_URL + '/fix?mode=auto', {
               method: 'POST',
               headers: { 'x-fixer-token': FIX_TOKEN, 'content-type': 'video/mp2t' },
               body: whole, signal: AbortSignal.timeout(32000),
             });
-            if (fr.ok) {
+            if (fr.status === 413 || fr.status === 422) noFix = true;
+            else if (fr.ok) {
               const b = Buffer.from(await fr.arrayBuffer());
               if (b.length >= 188 && b[0] === 0x47) outBuf = b;
             }
@@ -911,7 +933,10 @@ async function serveSeg(req, res, url, headers) {
             return;
           }
           fixStat.fail++;
-          fixDeadUntil = Date.now() + 60000;   // fixer offline: pausa 60s
+          // v8: pausa SOLO per KO vero (rete/5xx/timeout = PC spento o tunnel
+          // giu'); 413/422 (pezzo troppo grande / senza video) non avvelenano
+          // la pausa: il pezzo dopo riprova subito.
+          if (!noFix) fixDeadUntil = Date.now() + 45000;
           stats.seg++; stats.segBytes += whole.length;
           h['content-length'] = String(whole.length);
           res.writeHead(up.status, h);
@@ -1004,7 +1029,8 @@ const server = http.createServer(async (req, res) => {
       ntv: { token: ntvTokenCache.size, pl: ntvPlCache.size, ban: ntvStats.ban, throttled: ntvStats.throttled,
         banRemainS: Math.max(0, Math.round((ntvBanUntil - Date.now()) / 1000)), banBackoff: ntvBanCount },
       prune: pruneStat, stats,
-      fixer: { on: !!(FIX_URL && FIX_TOKEN), sent: fixStat.sent, fixed: fixStat.fixed,
+      fixer: { on: !!(FIX_URL && FIX_TOKEN), url: FIX_URL || 'SPENTO (LOCAL_FIX_URL vuota)',
+        sent: fixStat.sent, fixed: fixStat.fixed,
         fail: fixStat.fail, offlineS: Math.max(0, Math.ceil((fixDeadUntil - Date.now()) / 1000)) },
     });
     return;
@@ -1152,5 +1178,9 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log('ponte s4u su porta ' + PORT);
+  console.log('ponte s4u su porta ' + PORT + ' | ' + PONTE_VER);
+  // v8: il fixer e' la convergenza H265->PC per i seg serviti dal ponte (s4u):
+  // se e' spento per sbaglio (env LOCAL_FIX_URL vuota) qui si vede SUBITO.
+  if (FIX_URL && FIX_TOKEN) console.log('[fixer] convergenza H265->H264 ATTIVA: ' + FIX_URL + ' (token ' + (Object.prototype.hasOwnProperty.call(process.env, 'LOCAL_FIX_TOKEN') ? 'env' : 'default nel codice') + ')');
+  else console.log('[fixer] SPENTO (LOCAL_FIX_URL vuota): i seg H265 s4u NON passeranno dal PC');
 });
