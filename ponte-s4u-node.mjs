@@ -18,6 +18,22 @@
 //    il ponte resta solo per le playlist = zero banda Hostless per i seg ntv)
 // Con BRIDGE_TOKEN impostata (env), aggiungere &k=<token> a ogni richiesta.
 //
+// v9 (2026-12-27) - LA QUALITA' NON SI BUTTA VIA (720p/1080p -> H264 uguali):
+//   - Sintomo: 'alcuni canali sono ancora H265 perche' hanno il 1080p'. Il
+//     ponte sceglieva SEMPRE il primo feed/variante H264 (spesso 720p o meno)
+//     e scartava il 1080p appena era H265: o si perdeva la qualita', o il
+//     pezzo H265 restava tale. Ora:
+//   - (1) FEED s4u: vince la QUALITA' (1080p H265 batte 720p H264): i pezzi
+//         H265 vanno al PC col fixer (gia' attivo dalla v8) e tornano H264
+//         ALLA STESSA risoluzione. H264 nativo solo a parita' di qualita'.
+//   - (2) VARIANTE daddy: stessa regola nel master: si tiene la piu' alta
+//         (H264 nativo se e' almeno alta quanto la migliore, altrimenti la
+//         migliore anche se H265 -> fixer).
+//   - (3) 'Range: bytes=0-' (aperto da zero) = il player vuole TUTTO il
+//         pezzo: prima saltava il fixer (un 206 parziale non e' convertibile)
+//         = pezzo H265 servito tale e quale alle app TV. Ora si chiede
+//         l'intero 200 all'upstream e il pezzo passa dal fixer come gli altri.
+//
 // v8 (2026-12-26) - FIXER DI DEFAULT NEL CODICE (convergenza H265->PC):
 //   - I segmenti s4u serviti dal ponte NON passano dal worker: se il fixer
 //     vive solo nelle variabili del worker, questi flussi NON convergono mai
@@ -179,7 +195,7 @@ function tsParseVideoCodec(b) {
 
 // v2: versione, statistiche e single-flight (richieste concorrenti sullo
 // stesso canale = una sola chiamata upstream).
-const PONTE_VER = 'ponte-s4u-node v8 (2026-12-26)';
+const PONTE_VER = 'ponte-s4u-node v9 (2026-12-27)';
 const stats = { plS4u: 0, plDaddy: 0, plNtv: 0, seg: 0, segBytes: 0, err: 0, health: 0 };
 const inflight = new Map();   // chiave -> promessa in corso
 function singleFlight(key, fn) {
@@ -322,11 +338,7 @@ async function getFeeds(channelId) {
       quality: s.quality || '', hevc: !!s.hevc, health: (s.health && s.health.status) || 'unknown',
     }));
     if (!feeds.length) throw new Error('nessun feed Sports4U per ' + channelId);
-    const rank = (f) => (f.health === 'good' ? 100 : 0)
-      + (/uhd|2160/.test(String(f.quality)) ? 60 : /1080|fhd/.test(String(f.quality)) ? 50 :
-         /720/.test(String(f.quality)) ? 40 : /\bhd\b/.test(String(f.quality)) ? 35 : /raw/.test(String(f.quality)) ? 30 : 20)
-      + (f.hevc ? -12 : 0);
-    feeds.sort((a, b) => rank(b) - rank(a));
+    feeds.sort((a, b) => feedRank(b) - feedRank(a));
     feedsCache.set(channelId, { feeds, t: Date.now() });
     return feeds;
   });
@@ -370,14 +382,26 @@ function absEdge(raw) {
   for (let i = 1; i <= 10; i++) out.push('https://edge' + i + '.sports4u.st' + path);
   return out;
 }
-// v2: ?sf=N sceglie il feed N (come il worker); senza sf= si preferisce il
-// feed H264 sano (il feeds[0] puo' essere HEVC: su TV senza supporto = schermo
-// nero, come il worker v12.3). Se il feed scelto e' 410 'provider ended' si
-// prova il successivo (max 2).
+// v9: punteggio feed: health good, poi QUALITA' (uhd 60 / 1080p 50 / 720p 40 /
+// hd 35 / raw 30 / altro 20), H264 nativo preferito SOLO a parita' (-2).
+// Era -12: un feed 1080p H265 (48) finiva SOTTO un 720p H264 (40) e il 1080p
+// spariva. Ora la qualita' vince e l'H265 finisce al fixer del PC (H264 uguale).
+function feedRank(f) {
+  return (f.health === 'good' ? 100 : 0)
+    + (/uhd|2160/.test(String(f.quality)) ? 60 : /1080|fhd/.test(String(f.quality)) ? 50 :
+       /720/.test(String(f.quality)) ? 40 : /\bhd\b/.test(String(f.quality)) ? 35 : /raw/.test(String(f.quality)) ? 30 : 20)
+    + (f.hevc ? -2 : 0);
+}
+// v2: ?sf=N sceglie il feed N (come il worker); senza sf= si prende il feed
+// SANO con la qualita' PIU' ALTA (v9: anche se H265 — il fixer del PC lo
+// ridara' in H264 alla stessa risoluzione; prima si prendeva il primo H264
+// = spesso 720p quando c'era il 1080p). Se il feed scelto e' 410 'provider
+// ended' si prova il successivo (max 2).
 function pickFeed(feeds, sfN) {
   if (sfN >= 1 && sfN <= feeds.length) return feeds[sfN - 1];
-  const h264 = feeds.find((f) => !f.hevc && (!f.health || !/bad/i.test(f.health)));
-  return h264 || feeds[0];
+  const sani = feeds.filter((f) => !f.health || !/bad/i.test(f.health));
+  const pool = (sani.length ? sani : feeds).slice().sort((a, b) => feedRank(b) - feedRank(a));
+  return pool[0] || feeds[0];
 }
 async function getPlaylist(channelId, sfN) {
   const deadline = Date.now() + 22000;   // v2: il worker aspetta max 25s
@@ -566,10 +590,10 @@ async function fetchDaddyPlaylist(url, ref) {
   const txt = await r.text();
   if (!r.ok || !txt.includes('#EXTM3U')) throw new Error('playlist daddy HTTP ' + r.status + ' ' + txt.slice(0, 60).replace(/\s+/g, ' '));
   if (/#EXT-X-STREAM-INF/i.test(txt)) {
-    // v6: master con piu' varianti: si preferisce la variante H264
-    // (CODECS avc1 o assente) invece della PRIMA in lista, che puo'
-    // essere HEVC: player senza supporto H265 = schermo nero. Se tutte
-    // le varianti sono HEVC si prende la prima (meglio del buio).
+    // v9: si tiene la variante PIU' ALTA (per risoluzione, o banda se manca la
+    // risoluzione), anche se H265: il fixer del PC la ridara' in H264 alla
+    // stessa qualita'. H264 nativo solo se e' almeno alto quanto il migliore.
+    // (v6: prima si prendeva la PRIMA H264 in lista = spesso 720p o meno.)
     const lines = txt.split(/\r?\n/);
     const variants = [];
     let pending = null;
@@ -579,12 +603,18 @@ async function fetchDaddyPlaylist(url, ref) {
       if (l.startsWith('#EXT-X-STREAM-INF')) { pending = l; continue; }
       if (l.startsWith('#')) continue;
       if (pending != null) {
-        variants.push({ uri: l, hevc: /(hevc|hvc1|hev1|h265|dvh)/i.test(pending) });
+        variants.push({ uri: l, line: pending, hevc: /(hevc|hvc1|hev1|h265|dvh)/i.test(pending) });
         pending = null;
       }
     }
     if (variants.length) {
-      const pick = variants.find((v) => !v.hevc) || variants[0];
+      const qOf = (v) => { const rm = v.line.match(/RESOLUTION=(\d+)x(\d+)/);
+        if (rm) return parseInt(rm[1], 10) * parseInt(rm[2], 10);
+        const bw = v.line.match(/BANDWIDTH=(\d+)/); return bw ? parseInt(bw[1], 10) : 0; };
+      const best = Math.max.apply(null, variants.map(qOf));
+      const pick = variants.find((v) => !v.hevc && qOf(v) >= best)
+        || variants.find((v) => qOf(v) === best)
+        || variants[0];
       let abs; try { abs = new URL(pick.uri, url).toString(); } catch (e) { return { txt, url, ref }; }
       return fetchDaddyPlaylist(abs, ref);
     }
@@ -855,6 +885,14 @@ function sendText(res, status, text, headers) {
 // player prima e memoria costante anche sui pezzi da 13 MB. Timeout 30s e
 // abort dell'upstream se il client chiude la connessione a meta'.
 async function serveSeg(req, res, url, headers) {
+  // v9: 'Range: bytes=0-' (aperto da zero) = il player vuole TUTTO il pezzo:
+  // si chiede l'intero 200 all'upstream (lecito, RFC 7233) cosi' il pezzo puo'
+  // passare dal fixer. Prima un 'bytes=0-' saltava la conversione e le app TV
+  // ricevevano l'H265 tale e quale. Un range VERO (bytes=1000-) resta tale
+  // (un 206 parziale non e' convertibile).
+  const rangeFull = headers && headers.Range && /^bytes=0-\s*$/i.test(String(headers.Range));
+  if (rangeFull) delete headers.Range;
+  const clientRange = rangeFull ? '' : String(req.headers.range || '');
   const ac = new AbortController();
   let clientGone = false;
   const onGone = () => { clientGone = true; try { ac.abort(); } catch (e) {} };
@@ -887,7 +925,7 @@ async function serveSeg(req, res, url, headers) {
     // codec e' H265 il pezzo intero va al riparatore locale e torna H264;
     // se e' H264 (il caso normale) si serve in streaming come sempre. Fixer
     // offline -> originale + 60s di pausa.
-    if (FIX_URL && FIX_TOKEN && up.status === 200 && up.body && !req.headers.range
+    if (FIX_URL && FIX_TOKEN && up.status === 200 && up.body && !clientRange
         && Date.now() > fixDeadUntil && parseInt(len || '0', 10) <= FIXER_MAX_IN) {
       try {
         const rd = up.body.getReader();
