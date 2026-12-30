@@ -124,6 +124,19 @@
 //         mostra cache, grazia e contatori warm.
 //   - Env S4U_BASE (solo per test: default https://sports4u.st).
 //
+// v11 (2026-12-30) - TUTTI I CANALI S4U SEMPRE CALDI + CACHE BUONA PIU' LUNGA:
+//   - (1) WARM S4U A GIRO: il ponte tiene in lista i 14 canali che il worker
+//         usa via s4u (prov:'s4u') e ogni giro (15s) ne riaggiorna 5 in
+//         background (env WARM_S4U_BATCH): giro completo in 45s. I canali s4u
+//         usati ma non in lista si aggiungono da soli; lista sostituibile con
+//         env WARM_S4U_CHANNELS="Canale1.it,Canale2.it".
+//   - (2) GRAZIA S4U 25s -> 60s: la playlist buona resta servibile per 60s
+//         (piu' del giro warm di 45s), cosi' una richiesta che arriva mentre
+//         s4u singhiozza parte dalla copia buona. daddy 30s e ntv 15s restano.
+//   - (3) FRENO 429: se s4u risponde 429 (troppe richieste) il warm s4u si
+//         ferma per 60s (le richieste del player restano attive) e /health
+//         mostra il contatore s4u429 (n, ultimo 429, pausa rimasta).
+//
 // Avvio: node ponte-s4u-node.mjs   (porta: env PORT, default 3000)
 // Variabili: PORT, PUBLIC_URL, BRIDGE_TOKEN (opzionale: protegge il ponte),
 //   LOCAL_FIX_URL + LOCAL_FIX_TOKEN (opzionale: riparatore H265->H264, stesso
@@ -217,8 +230,15 @@ function tsParseVideoCodec(b) {
 
 // v2: versione, statistiche e single-flight (richieste concorrenti sullo
 // stesso canale = una sola chiamata upstream).
-const PONTE_VER = 'ponte-s4u-node v10 (2026-12-30)';
+const PONTE_VER = 'ponte-s4u-node v11 (2026-12-30)';
 const stats = { plS4u: 0, plDaddy: 0, plNtv: 0, seg: 0, segBytes: 0, err: 0, health: 0, grace: 0 };
+// v11: contatore 429 di s4u (anti-burst) + pausa del warm s4u (60s)
+const s4u429 = { n: 0, lastAt: 0 };
+let s4u429PauseUntil = 0;
+function note429(where) {
+  s4u429.n++; s4u429.lastAt = Date.now(); s4u429PauseUntil = Date.now() + 60000;
+  s4u429.where = String(where || '');
+}
 const inflight = new Map();   // chiave -> promessa in corso
 function singleFlight(key, fn) {
   const cur = inflight.get(key);
@@ -242,7 +262,7 @@ const FEEDS_TTL = 60 * 1000;   // v10: era 120s
 const TICKET_TTL = 100 * 1000;
 // v10: cache playlist, grazia e memo 'nessun feed'
 const S4U_PL_FRESH_MS = 3000;
-const S4U_PL_GRACE_MS = 25000;
+const S4U_PL_GRACE_MS = 60000;   // v11: era 25000 (piu' lungo del giro warm di 45s)
 const s4uPlCache = new Map();      // channelId|sf -> { txt, base, playRef, t }
 const feedsMissCache = new Map();  // channelId -> t ultimo 'nessun feed'
 const FEEDS_MISS_TTL = 15000;
@@ -406,6 +426,7 @@ async function getTicket(feed, playRef, force) {
       });
     }
     // v10: 429 = troppe richieste (anti-burst): aspetta e riprova (max 2 volte)
+    if (r.status === 429) note429('watch ' + feed.ref);
     for (let a = 0; a < 2 && r.status === 429; a++) {
       await sleep(1500 + 500 * a);
       r = await fetch(BASE + '/api/watch', {
@@ -413,6 +434,7 @@ async function getTicket(feed, playRef, force) {
         body: JSON.stringify({ ref: feed.ref, gate: await earnGate(playRef) }),
         signal: AbortSignal.timeout(15000),
       });
+      if (r.status === 429) note429('watch ' + feed.ref);
     }
     if (!r.ok) throw new Error('watch Sports4U HTTP ' + r.status);
     const j = await r.json();
@@ -502,6 +524,7 @@ async function s4uFetchPlaylist(channelId, sfN) {
           const txt = await r.text();
           if (r.ok && txt.includes('#EXTM3U')) return { txt, base: u, playRef };
           lastErr = 'HTTP ' + r.status + ' ' + txt.slice(0, 60).replace(/\s+/g, ' ');
+          if (r.status === 429) note429('playlist ' + channelId);
           if (r.status === 410) { retry = true; break; }   // v10: 'provider ended' = fonte, inutile provare gli altri edge: si riprova con un biglietto nuovo dopo l'attesa
           if (r.status === 403) { retry = true; continue; }   // v10: biglietto/edge rifiutato -> nuovo ticket
         } catch (e) { lastErr = e && e.message ? e.message : String(e); }
@@ -977,10 +1000,21 @@ async function ntvPlaylist(id, force) {
 // Un canale che 'a volte va e a volte no' torna su da solo: il giro warm lo
 // riprova in background ogni 15s e, appena risponde, la playlist calda resta
 // in cache (fino alla grazia). Il player non paga i tentativi a vuoto.
+// v11: i canali s4u del worker sono TUTTI in lista fissa e si aggiornano a
+// giro (WARM_S4U_BATCH per giro, default 5): 14 canali = giro completo 45s.
 const WARM_ON = String(process.env.WARM || '1') !== '0';
 const WARM_INTERVAL_MS = Math.max(5, parseInt(process.env.WARM_INTERVAL_S || '15', 10) || 15) * 1000;
 const WARM_WINDOW_MS = 3 * 60 * 1000;
 const WARM_EXTRA = String(process.env.WARM_CHANNELS || '').split(',').map((x) => x.trim()).filter(Boolean);
+// v11: i 14 canali che il worker usa via s4u di default (prov:'s4u' in
+// resolvers v2.24). Env WARM_S4U_CHANNELS li sostituisce (virgola).
+const WARM_S4U_FIXED = String(process.env.WARM_S4U_CHANNELS || '').trim()
+  ? String(process.env.WARM_S4U_CHANNELS).split(',').map((x) => x.trim()).filter(Boolean)
+  : ['SkySport24.it', 'SkySportMotoGP.it', 'SkyCinemaUno.it', 'SkyCinemaAction.it', 'SkyCinemaComedy.it',
+     'SkyCinemaRomance.it', 'SkyCinemaSuspense.it', 'SkyAtlantic.it', 'SkyUno.it', 'SkyArte.it',
+     'Rai5.it', 'RaiNews24.it', 'Italia1.it', 'Nove.it'];
+const WARM_S4U_BATCH = Math.min(20, Math.max(1, parseInt(process.env.WARM_S4U_BATCH || '5', 10) || 5));
+let warmS4uCursor = 0;
 const recentCh = new Map();   // 'prov|id' -> ultimo uso
 const warmStat = { runs: 0, ok: 0, ko: 0, last: '', lastAt: 0 };
 let warmRunning = false;
@@ -1008,7 +1042,20 @@ async function warmOnce() {
   }
   for (const prov of ['s4u', 'daddy', 'ntv']) byProv[prov].sort((a, b) => b.t - a.t);
   const jobs = [];
-  for (const x of byProv.s4u.slice(0, 4)) jobs.push(['s4u', x.id, () => getPlaylist(x.id, 0, true)]);
+  // v11: s4u = lista fissa del worker a giro + canali s4u usati ma non in lista.
+  // Se s4u ha dato 429 da poco il warm s4u si ferma per la pausa (60s).
+  if (now >= s4u429PauseUntil) {
+    const s4uPool = [];
+    const seen = new Set();
+    for (const id of WARM_S4U_FIXED) if (id && !seen.has(id)) { seen.add(id); s4uPool.push(id); }
+    for (const x of byProv.s4u) if (x.id && !seen.has(x.id)) { seen.add(x.id); s4uPool.push(x.id); }
+    const nS4u = Math.min(WARM_S4U_BATCH, s4uPool.length);
+    for (let k = 0; k < nS4u; k++) {
+      const id = s4uPool[(warmS4uCursor + k) % s4uPool.length];
+      jobs.push(['s4u', id, () => getPlaylist(id, 0, true)]);
+    }
+    if (s4uPool.length) warmS4uCursor = (warmS4uCursor + nS4u) % s4uPool.length;
+  }
   for (const x of byProv.daddy.slice(0, 3)) jobs.push(['daddy', x.id, () => getDaddyPlaylist(x.id, true)]);
   for (const x of byProv.ntv.slice(0, 2)) jobs.push(['ntv', x.id, () => ntvPlaylist(x.id, true)]);
   if (!jobs.length) return;
@@ -1208,7 +1255,9 @@ const server = http.createServer(async (req, res) => {
       feeds: feedsCache.size, tickets: ticketCache.size,
       plCache: { s4u: s4uPlCache.size, daddy: daddyPlCache.size, ntv: ntvPlCache.size, feedsMiss: feedsMissCache.size },
       warm: { on: WARM_ON, intervalS: WARM_INTERVAL_MS / 1000, recent: recentCh.size, extra: WARM_EXTRA.length, running: warmRunning,
+        s4uList: WARM_S4U_FIXED.length, s4uBatch: WARM_S4U_BATCH, s4uCursor: warmS4uCursor, s4u429PauseS: Math.max(0, Math.round((s4u429PauseUntil - now) / 1000)),
         runs: warmStat.runs, ok: warmStat.ok, ko: warmStat.ko, last: warmStat.last, lastAgoS: warmStat.lastAt ? Math.round((now - warmStat.lastAt) / 1000) : null },
+      s4u429: { n: s4u429.n, lastAgoS: s4u429.lastAt ? Math.round((now - s4u429.lastAt) / 1000) : null, where: s4u429.where || '' },
       daddy: daddyCache.size, daddyFail: daddyFail.size,
       ntv: { token: ntvTokenCache.size, pl: ntvPlCache.size, ban: ntvStats.ban, throttled: ntvStats.throttled,
         banRemainS: Math.max(0, Math.round((ntvBanUntil - Date.now()) / 1000)), banBackoff: ntvBanCount },
@@ -1395,7 +1444,7 @@ if (WARM_ON) {
 }
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log('ponte s4u su porta ' + PORT + ' | ' + PONTE_VER + ' | warm ' + (WARM_ON ? ('ogni ' + (WARM_INTERVAL_MS / 1000) + 's' + (WARM_EXTRA.length ? ' + ' + WARM_EXTRA.length + ' fissi' : '')) : 'SPENTO'));
+  console.log('ponte s4u su porta ' + PORT + ' | ' + PONTE_VER + ' | warm ' + (WARM_ON ? ('ogni ' + (WARM_INTERVAL_MS / 1000) + 's | s4u fissi ' + WARM_S4U_FIXED.length + ' a giro di ' + WARM_S4U_BATCH + ' | grazia s4u ' + Math.round(S4U_PL_GRACE_MS / 1000) + 's' + (WARM_EXTRA.length ? ' + ' + WARM_EXTRA.length + ' da env' : '')) : 'SPENTO'));
   // v8: il fixer e' la convergenza H265->PC per i seg serviti dal ponte (s4u):
   // se e' spento per sbaglio (env LOCAL_FIX_URL vuota) qui si vede SUBITO.
   if (FIX_URL && FIX_TOKEN) console.log('[fixer] convergenza H265->H264 ATTIVA: ' + FIX_URL + ' (token ' + (Object.prototype.hasOwnProperty.call(process.env, 'LOCAL_FIX_TOKEN') ? 'env' : 'default nel codice') + ')');
