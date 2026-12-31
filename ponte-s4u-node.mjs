@@ -136,6 +136,21 @@
 //   - (3) FRENO 429: se s4u risponde 429 (troppe richieste) il warm s4u si
 //         ferma per 60s (le richieste del player restano attive) e /health
 //         mostra il contatore s4u429 (n, ultimo 429, pausa rimasta).
+// v12 (2026-12-30) - FRENO ANCHE SUL 403 DI S4U:
+//   - (1) s4u risponde 403 (IP del ponte bloccato/limitato) oppure 429
+//         (troppe richieste): il giro automatico s4u si ferma (90s per il
+//         403, 60s per il 429) invece di insistere ogni 15s. Le richieste
+//         del player restano attive.
+//   - (2) /health mostra s4u429 (n) e s4u403 (n, dove, quando) e
+//         warm.s4uPauseS (secondi di pausa rimasti).
+//   - (3) Il calcolo del 403 copre feeds, watch e playlist di s4u.
+// v13 (2026-12-31) - FRENO ANCHE SUI KO DI RETE (fetch failed / timeout):
+//   - (1) se il warm s4u fallisce 3 volte di fila (per esempio 'fetch failed'
+//         o timeout, quando s4u non risponde dal ponte) il giro automatico
+//         s4u si ferma con attese crescenti: 60s, 120s, 240s, 480s, max 600s.
+//         Un successo azzera il conteggio. Le richieste del player restano
+//         attive.
+//   - (2) /health mostra warm.s4uFailStreak (KO di fila del warm s4u).
 //
 // Avvio: node ponte-s4u-node.mjs   (porta: env PORT, default 3000)
 // Variabili: PORT, PUBLIC_URL, BRIDGE_TOKEN (opzionale: protegge il ponte),
@@ -230,14 +245,33 @@ function tsParseVideoCodec(b) {
 
 // v2: versione, statistiche e single-flight (richieste concorrenti sullo
 // stesso canale = una sola chiamata upstream).
-const PONTE_VER = 'ponte-s4u-node v11 (2026-12-30)';
+const PONTE_VER = 'ponte-s4u-node v13 (2026-12-31)';
 const stats = { plS4u: 0, plDaddy: 0, plNtv: 0, seg: 0, segBytes: 0, err: 0, health: 0, grace: 0 };
-// v11: contatore 429 di s4u (anti-burst) + pausa del warm s4u (60s)
-const s4u429 = { n: 0, lastAt: 0 };
-let s4u429PauseUntil = 0;
-function note429(where) {
-  s4u429.n++; s4u429.lastAt = Date.now(); s4u429PauseUntil = Date.now() + 60000;
-  s4u429.where = String(where || '');
+// v11: contatore 429 di s4u (anti-burst) + pausa del warm s4u
+// v12: anche 403 (IP bloccato/limitato da s4u) ferma il warm s4u per 90s
+const s4u429 = { n: 0, lastAt: 0, where: '' };
+const s4u403 = { n: 0, lastAt: 0, where: '' };
+let s4uWarmPauseUntil = 0;
+function noteLimit(code, where) {
+  const now = Date.now();
+  if (code === 429) { s4u429.n++; s4u429.lastAt = now; s4u429.where = String(where || ''); s4uWarmPauseUntil = now + 60000; }
+  else if (code === 403) { s4u403.n++; s4u403.lastAt = now; s4u403.where = String(where || ''); s4uWarmPauseUntil = Math.max(s4uWarmPauseUntil, now + 90000); }
+}
+// v13: FRENO ANCHE SUI KO DI RETE. Se il warm s4u fallisce per errori di rete
+// ('fetch failed', timeout) o di fonte, non insiste ogni 15s: dopo 3 KO di
+// fila mette in pausa il warm s4u con attese crescenti (60s, 120s, 240s,
+// 480s, max 600s). Un successo azzera il conteggio. Le richieste del player
+// restano attive.
+const s4uWarmFail = { streak: 0 };
+function noteWarmS4u(ok, msg) {
+  const now = Date.now();
+  if (ok) { s4uWarmFail.streak = 0; return; }
+  s4uWarmFail.streak++;
+  if (s4uWarmFail.streak >= 3) {
+    const k = Math.min(4, Math.floor((s4uWarmFail.streak - 3) / 2));
+    const ms = Math.min(600000, 60000 * Math.pow(2, k));
+    s4uWarmPauseUntil = Math.max(s4uWarmPauseUntil, now + ms);
+  }
 }
 const inflight = new Map();   // chiave -> promessa in corso
 function singleFlight(key, fn) {
@@ -388,7 +422,7 @@ async function getFeeds(channelId, noCache) {
     }
     const r = await fetch(BASE + '/api/streams/channels/' + encodeURIComponent(channelId) + '?lang=en&country=IT',
       { headers: { 'User-Agent': UA, 'Accept': 'application/json', 'Referer': BASE + '/', 'Origin': BASE }, signal: AbortSignal.timeout(15000) });
-    if (!r.ok) throw new Error('feed Sports4U HTTP ' + r.status);
+    if (!r.ok) { if (r.status === 403 || r.status === 429) noteLimit(r.status, 'feeds ' + channelId); throw new Error('feed Sports4U HTTP ' + r.status); }
     const j = await r.json();
     const feeds = (j.data || []).filter((x) => x.ref).map((s) => ({
       ref: String(s.ref), streamId: String(s.streamId || ''), name: String(s.name || ''),
@@ -426,7 +460,8 @@ async function getTicket(feed, playRef, force) {
       });
     }
     // v10: 429 = troppe richieste (anti-burst): aspetta e riprova (max 2 volte)
-    if (r.status === 429) note429('watch ' + feed.ref);
+    if (r.status === 429) noteLimit(429, 'watch ' + feed.ref);
+    if (r.status === 403) noteLimit(403, 'watch ' + feed.ref);
     for (let a = 0; a < 2 && r.status === 429; a++) {
       await sleep(1500 + 500 * a);
       r = await fetch(BASE + '/api/watch', {
@@ -434,7 +469,8 @@ async function getTicket(feed, playRef, force) {
         body: JSON.stringify({ ref: feed.ref, gate: await earnGate(playRef) }),
         signal: AbortSignal.timeout(15000),
       });
-      if (r.status === 429) note429('watch ' + feed.ref);
+      if (r.status === 429) noteLimit(429, 'watch ' + feed.ref);
+      if (r.status === 403) noteLimit(403, 'watch ' + feed.ref);
     }
     if (!r.ok) throw new Error('watch Sports4U HTTP ' + r.status);
     const j = await r.json();
@@ -524,7 +560,7 @@ async function s4uFetchPlaylist(channelId, sfN) {
           const txt = await r.text();
           if (r.ok && txt.includes('#EXTM3U')) return { txt, base: u, playRef };
           lastErr = 'HTTP ' + r.status + ' ' + txt.slice(0, 60).replace(/\s+/g, ' ');
-          if (r.status === 429) note429('playlist ' + channelId);
+          if (r.status === 403 || r.status === 429) noteLimit(r.status, 'playlist ' + channelId);
           if (r.status === 410) { retry = true; break; }   // v10: 'provider ended' = fonte, inutile provare gli altri edge: si riprova con un biglietto nuovo dopo l'attesa
           if (r.status === 403) { retry = true; continue; }   // v10: biglietto/edge rifiutato -> nuovo ticket
         } catch (e) { lastErr = e && e.message ? e.message : String(e); }
@@ -1044,7 +1080,7 @@ async function warmOnce() {
   const jobs = [];
   // v11: s4u = lista fissa del worker a giro + canali s4u usati ma non in lista.
   // Se s4u ha dato 429 da poco il warm s4u si ferma per la pausa (60s).
-  if (now >= s4u429PauseUntil) {
+  if (now >= s4uWarmPauseUntil) {
     const s4uPool = [];
     const seen = new Set();
     for (const id of WARM_S4U_FIXED) if (id && !seen.has(id)) { seen.add(id); s4uPool.push(id); }
@@ -1059,8 +1095,12 @@ async function warmOnce() {
   for (const x of byProv.daddy.slice(0, 3)) jobs.push(['daddy', x.id, () => getDaddyPlaylist(x.id, true)]);
   for (const x of byProv.ntv.slice(0, 2)) jobs.push(['ntv', x.id, () => ntvPlaylist(x.id, true)]);
   if (!jobs.length) return;
-  await Promise.all(jobs.map(([prov, id, fn]) => fn().then(() => { warmStat.ok++; }).catch((e) => {
-    warmStat.ko++; warmStat.last = prov + ' ' + id + ': ' + (e && e.message ? e.message : String(e)).slice(0, 140); warmStat.lastAt = Date.now();
+  await Promise.all(jobs.map(([prov, id, fn]) => fn().then(() => {
+    warmStat.ok++; if (prov === 's4u') noteWarmS4u(true);
+  }).catch((e) => {
+    const emsg = (e && e.message ? e.message : String(e)).slice(0, 140);
+    warmStat.ko++; warmStat.last = prov + ' ' + id + ': ' + emsg; warmStat.lastAt = Date.now();
+    if (prov === 's4u') noteWarmS4u(false, emsg);
   })));
 }
 
@@ -1255,9 +1295,11 @@ const server = http.createServer(async (req, res) => {
       feeds: feedsCache.size, tickets: ticketCache.size,
       plCache: { s4u: s4uPlCache.size, daddy: daddyPlCache.size, ntv: ntvPlCache.size, feedsMiss: feedsMissCache.size },
       warm: { on: WARM_ON, intervalS: WARM_INTERVAL_MS / 1000, recent: recentCh.size, extra: WARM_EXTRA.length, running: warmRunning,
-        s4uList: WARM_S4U_FIXED.length, s4uBatch: WARM_S4U_BATCH, s4uCursor: warmS4uCursor, s4u429PauseS: Math.max(0, Math.round((s4u429PauseUntil - now) / 1000)),
+        s4uList: WARM_S4U_FIXED.length, s4uBatch: WARM_S4U_BATCH, s4uCursor: warmS4uCursor, s4uPauseS: Math.max(0, Math.round((s4uWarmPauseUntil - now) / 1000)),
+        s4uFailStreak: s4uWarmFail.streak,
         runs: warmStat.runs, ok: warmStat.ok, ko: warmStat.ko, last: warmStat.last, lastAgoS: warmStat.lastAt ? Math.round((now - warmStat.lastAt) / 1000) : null },
       s4u429: { n: s4u429.n, lastAgoS: s4u429.lastAt ? Math.round((now - s4u429.lastAt) / 1000) : null, where: s4u429.where || '' },
+      s4u403: { n: s4u403.n, lastAgoS: s4u403.lastAt ? Math.round((now - s4u403.lastAt) / 1000) : null, where: s4u403.where || '' },
       daddy: daddyCache.size, daddyFail: daddyFail.size,
       ntv: { token: ntvTokenCache.size, pl: ntvPlCache.size, ban: ntvStats.ban, throttled: ntvStats.throttled,
         banRemainS: Math.max(0, Math.round((ntvBanUntil - Date.now()) / 1000)), banBackoff: ntvBanCount },
