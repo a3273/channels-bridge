@@ -245,7 +245,7 @@ function tsParseVideoCodec(b) {
 
 // v2: versione, statistiche e single-flight (richieste concorrenti sullo
 // stesso canale = una sola chiamata upstream).
-const PONTE_VER = 'ponte-s4u-node v13 (2026-12-31)';
+const PONTE_VER = 'ponte-s4u-node v14 (2026-12-31)';
 const stats = { plS4u: 0, plDaddy: 0, plNtv: 0, seg: 0, segBytes: 0, err: 0, health: 0, grace: 0 };
 // v11: contatore 429 di s4u (anti-burst) + pausa del warm s4u
 // v12: anche 403 (IP bloccato/limitato da s4u) ferma il warm s4u per 90s
@@ -1039,7 +1039,10 @@ async function ntvPlaylist(id, force) {
 // v11: i canali s4u del worker sono TUTTI in lista fissa e si aggiornano a
 // giro (WARM_S4U_BATCH per giro, default 5): 14 canali = giro completo 45s.
 const WARM_ON = String(process.env.WARM || '1') !== '0';
-const WARM_INTERVAL_MS = Math.max(5, parseInt(process.env.WARM_INTERVAL_S || '15', 10) || 15) * 1000;
+// v14: WARM LEGGERO. Era 5 canali s4u ogni 15s = 20 richieste/min a sports4u,
+// che lo bloccava (403/429) e bloccava anche il ponte per i player. Ora 2
+// canali ogni 30s = 4 richieste/min; il giro completo resta ok (7 min).
+const WARM_INTERVAL_MS = Math.max(5, parseInt(process.env.WARM_INTERVAL_S || '30', 10) || 30) * 1000;
 const WARM_WINDOW_MS = 3 * 60 * 1000;
 const WARM_EXTRA = String(process.env.WARM_CHANNELS || '').split(',').map((x) => x.trim()).filter(Boolean);
 // v11: i 14 canali che il worker usa via s4u di default (prov:'s4u' in
@@ -1049,7 +1052,7 @@ const WARM_S4U_FIXED = String(process.env.WARM_S4U_CHANNELS || '').trim()
   : ['SkySport24.it', 'SkySportMotoGP.it', 'SkyCinemaUno.it', 'SkyCinemaAction.it', 'SkyCinemaComedy.it',
      'SkyCinemaRomance.it', 'SkyCinemaSuspense.it', 'SkyAtlantic.it', 'SkyUno.it', 'SkyArte.it',
      'Rai5.it', 'RaiNews24.it', 'Italia1.it', 'Nove.it'];
-const WARM_S4U_BATCH = Math.min(20, Math.max(1, parseInt(process.env.WARM_S4U_BATCH || '5', 10) || 5));
+const WARM_S4U_BATCH = Math.min(20, Math.max(1, parseInt(process.env.WARM_S4U_BATCH || '2', 10) || 2));
 let warmS4uCursor = 0;
 const recentCh = new Map();   // 'prov|id' -> ultimo uso
 const warmStat = { runs: 0, ok: 0, ko: 0, last: '', lastAt: 0 };
