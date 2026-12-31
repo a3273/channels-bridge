@@ -245,7 +245,7 @@ function tsParseVideoCodec(b) {
 
 // v2: versione, statistiche e single-flight (richieste concorrenti sullo
 // stesso canale = una sola chiamata upstream).
-const PONTE_VER = 'ponte-s4u-node v14 (2026-12-31)';
+const PONTE_VER = 'ponte-s4u-node v15 (2026-12-31)';
 const stats = { plS4u: 0, plDaddy: 0, plNtv: 0, seg: 0, segBytes: 0, err: 0, health: 0, grace: 0 };
 // v11: contatore 429 di s4u (anti-burst) + pausa del warm s4u
 // v12: anche 403 (IP bloccato/limitato da s4u) ferma il warm s4u per 90s
@@ -295,8 +295,8 @@ const ticketCache = new Map();  // ref -> { url, until }
 const FEEDS_TTL = 60 * 1000;   // v10: era 120s
 const TICKET_TTL = 100 * 1000;
 // v10: cache playlist, grazia e memo 'nessun feed'
-const S4U_PL_FRESH_MS = 3000;
-const S4U_PL_GRACE_MS = 60000;   // v11: era 25000 (piu' lungo del giro warm di 45s)
+const S4U_PL_FRESH_MS = 1500;   // v15: era 3000 (segmenti s4u da 2s: il worker chiede ogni ~2s)
+const S4U_PL_GRACE_MS = 20000;   // v15: era 60000 (playlist vecchia di 1 minuto = segmenti morti)
 const s4uPlCache = new Map();      // channelId|sf -> { txt, base, playRef, t }
 const feedsMissCache = new Map();  // channelId -> t ultimo 'nessun feed'
 const FEEDS_MISS_TTL = 15000;
